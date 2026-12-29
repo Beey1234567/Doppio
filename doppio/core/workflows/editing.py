@@ -2,13 +2,172 @@
 
 import asyncio
 import time
+from dataclasses import dataclass
 
-from ...domain.actions import Click, Fill, Insert, Key, Plan, TypeText
+from ...domain.actions import Click, Fill, Insert, Key, Plan, SelectText, TypeText
+from ...domain.capabilities import editor_command
 from ...domain.context import Frame
 from ...domain.decisions import MissingTarget, Rejected, Uncertain, UnconfirmedInsertion, question
+from ..candidates import Field, range_editor, same_named_field, workspace_controls
 from ..perception import edit_comparison
-from ..ports import Decisions
+from ..ports import Decisions, Desktop
 from .context import Work
+from .observation import Observation
+
+
+def same_editor(desktop: Desktop, state: dict, action: Key | SelectText) -> bool:
+    """Compare a named editor or tool workspace without relying on scan order."""
+    if desktop.service != state.get("active_service") or any(c.get("modal") for c in desktop.controls):
+        return False
+    original = state.get("controls", [])
+    if isinstance(action, SelectText):
+        editor = range_editor(original)
+        return editor is not None and editor == range_editor(desktop.controls)
+    return (
+        bool(desktop.shortcut_scope)
+        and desktop.shortcut_scope == state.get("shortcut_scope")
+        and workspace_controls(original) == workspace_controls(desktop.controls)
+    )
+
+
+async def editor_review_frame(work: Work, state: dict, before: Frame, plan: Plan) -> Frame | None:
+    """Use current evidence for a single editor proposal before its first review."""
+    desktop = work.desktop
+    if (
+        not work.visual_decisions
+        or not state.get("continuous")
+        or state.get("source") not in {"typed", "speech"}
+        or not before.foreground
+        or not before.image
+        or before.same_view(desktop.frame)
+        or plan.say
+        or plan._approval
+        or plan._routine
+        or len(plan.alternatives) != 1
+    ):
+        return None
+    action = plan.alternatives[0]
+    controls = state.get("controls", [])
+    if isinstance(action, (Fill, Insert)):
+        if (
+            before.app != "com.google.Chrome"
+            or not before.target
+            or not before.bindings
+            or plan.more
+            or state.get("pending_question")
+            or (isinstance(action, Fill) and len(action.fields) != 1)
+        ):
+            return None
+        entry = action if isinstance(action, Insert) else action.fields[0]
+        if entry.text not in state["current_request"]:
+            return None
+    elif isinstance(action, SelectText):
+        if range_editor(controls) is None or action.text not in state["current_request"]:
+            return None
+    elif not editor_command(state.get("shortcut_scope"), action) or any(
+        c.get("modal") or c["role"] in {"AXFocusedField", "AXInsertField"} for c in controls
+    ):
+        # Never transplant coordinates, free-form keys or a destructive operation.
+        return None
+
+    def current() -> Frame:
+        frame = desktop.frame
+        if not frame or not frame.continues(before) or time.monotonic() - before.received >= 12:
+            raise MissingTarget("The editor changed while preparing the review.")
+        return frame
+
+    frame = current()
+    # A repaint clears the scan. Wait only for missing data. A conflicting
+    # scan already in hand must never be replaced with a more convenient one.
+    if not desktop.controls and not desktop.shortcut_scope:
+        await desktop.visible_controls(budget=0.35)
+        work.ui.check_current()
+        frame = current()
+    if isinstance(action, (Fill, Insert)):
+        if (
+            desktop.service != state.get("active_service")
+            or any(
+                c.get("modal") or (c["id"] == entry.id and c.get("enabled") is False)
+                for c in (*controls, *desktop.controls)
+            )
+            or not same_named_field(before, frame, action)
+        ):
+            raise MissingTarget("The original field is no longer visible.")
+    elif not same_editor(desktop, state, action):
+        raise MissingTarget("The editor changed before review.")
+    return frame
+
+
+async def wait_for_reviewed_range(work: Work, state: dict, reviewed: Frame, action: SelectText) -> bool:
+    """A second blink may return to the exact reviewed image. Never carry a vote to new pixels."""
+    desktop = work.desktop
+    remaining = min(0.6, reviewed.received + 12 - time.monotonic())
+    if remaining <= 0:
+        return False
+    try:
+        async with asyncio.timeout(remaining):
+            while True:
+                work.ui.check_current()
+                current = desktop.frame
+                if not current or not current.continues(reviewed):
+                    return False
+                if not desktop.controls:
+                    await desktop.visible_controls(budget=0.2)
+                    work.ui.check_current()
+                    current = desktop.frame
+                if (
+                    not current
+                    or not current.continues(reviewed)
+                    or not same_editor(desktop, state, action)
+                ):
+                    return False
+                if reviewed.same_view(current):
+                    desktop.metric("text_view_restored", 1)
+                    return True
+                await desktop.next_frame(current.seq, reviewed.window)
+    except TimeoutError:
+        work.ui.check_current()
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionView:
+    """Local context for a native exact selection. Carries no style authority."""
+
+    frame: Frame
+    field: Field | None
+    reviewed: Observation | None = None
+
+    def local_review(self, work: Work, current: Frame) -> bool:
+        """Only the next reviewed style on an exactly read-back selection."""
+        return bool(
+            self.reviewed
+            and self.field
+            and self.frame.same_view(current)
+            and self.frame.seq > self.reviewed.frame.seq
+            and (self.frame.continues(self.reviewed.frame) or self.frame.same_view(self.reviewed.frame))
+            and self.reviewed.current(work.desktop, transition=True)
+            and range_editor(work.desktop.controls) == self.field
+        )
+
+    def check(self, work: Work, current: Frame | None) -> None:
+        controls = work.desktop.controls
+        editor = range_editor(controls)
+        if (
+            not current
+            or not self.frame.same_surface(current)
+            or current.surface_seq > self.frame.seq
+            or work.desktop.modal_active is True
+            or any(c.get("modal") for c in controls)
+            or (self.field and controls and editor != self.field)
+        ):
+            raise MissingTarget("The selected editor changed.")
+        if not self.frame.same_view(current):
+            # The highlight and toolbar often repaint separately. Review the
+            # later pixels only if the scan still identifies the same editor.
+            if not self.field or editor != self.field or not current.continues(self.frame):
+                raise MissingTarget("The selected text changed.")
+            work.desktop.metric("text_view_refreshed", 1)
 
 
 def fields_arrived(work: Work, state: dict, plan: Plan, before: Frame) -> bool:

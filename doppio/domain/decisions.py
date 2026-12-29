@@ -14,6 +14,10 @@ class LocalAudioError(Rejected):
         super().__init__(f"Local speech transport failed ({code})")
 
 
+class AudioStalled(Rejected):
+    """Microphone input stopped before an utterance could be completed."""
+
+
 class Uncertain(Rejected):
     """A valid distribution had no sufficiently likely choice."""
 
@@ -42,6 +46,18 @@ class ViewNotPosted(Rejected):
     """The screen preflight expired before any desktop event was posted."""
 
 
+class InputRefused(ViewNotPosted):
+    """Local preflight or a matching native receipt established that no effect started."""
+
+    def __init__(self, reason: str, message: str):
+        self.reason = reason
+        super().__init__(message)
+
+
+class ButtonNotPosted(ViewNotPosted):
+    """The native foreground button preflight expired before activation."""
+
+
 class FieldNotPosted(ViewNotPosted):
     """The native resolver rejected an empty field before focusing or typing."""
 
@@ -57,6 +73,18 @@ class UnconfirmedInsertion(Rejected):
 
 class MissingTarget(Rejected):
     """No eligible visible control could be identified before dispatch."""
+
+
+class UnclearGoal(MissingTarget):
+    """The reviewer could not establish how far the current task extends."""
+
+
+class UnclearTextEdit(MissingTarget):
+    """The proposed literal edit did not match the complete instruction."""
+
+
+class PolicyDenied(Rejected):
+    """An independent policy check vetoed a candidate. Never re-propose it."""
 
 
 class NeedsEvidence(MissingTarget):

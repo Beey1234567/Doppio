@@ -23,6 +23,7 @@ class Models:
         self.config = config
         self.metric = metric
         self.pool = {}
+        self._request_index = 0
         self.detector = Detector(config.asr)
         self._stack: AsyncExitStack | None = None
         self._reasoning: Responses
@@ -62,6 +63,8 @@ class Models:
     async def ask(
         self, state: dict, questions: dict, image: str = "", fmt: str = "jpg"
     ) -> dict[str, str]:
+        self._request_index += 1
+        self.metric("request_index", self._request_index)
         return await self._decision.ask(state, questions, image, fmt)
 
     async def reason(
@@ -93,8 +96,16 @@ class Models:
                 "literal"
             }:
                 return miss.decided
+            self.metric("edit_uncertain", 1)
+            for key in ("ordinary", "field", "literal", "operation"):
+                if key in questions and key not in miss.decided:
+                    self.metric(key + "_abstention", 1)
             return None
-        except (aiohttp.ClientError, TimeoutError, Rejected, ValueError, TypeError, KeyError):
+        except TimeoutError:
+            self.metric("edit_timeout", 1)
+            return None
+        except (aiohttp.ClientError, Rejected, ValueError, TypeError, KeyError):
+            self.metric("edit_unavailable", 1)
             return None
 
     async def select(

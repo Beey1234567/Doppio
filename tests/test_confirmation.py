@@ -99,6 +99,17 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
         self.s.accept(dict(event="receipt", epoch=1, id=self.token, result="ok", info="one"))
         self.assertEqual(await self.job, "one")
 
+    async def test_selective_speech_leaves_confirmation_to_native_writer(self):
+        self.s.cfg.runtime.speech_interruption = "selective"
+        self.s.accept(self.request)
+        self.s.heard("start", "")
+        self.s.heard("final", "yes")
+        await asyncio.sleep(0)
+        self.assertEqual(self.output("confirmation_text")[0]["id"], self.token)
+        self.assertFalse(self.job.done())
+        self.policy.ask.assert_not_called()
+        self.s.run.assert_not_called()
+
     async def test_redirect_supersedes_input_once_as_speech(self):
         self.s.accept(self.request)
         self.s.heard("start", "")
@@ -162,6 +173,17 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
         self.s.accept(dict(event="cancel", epoch=1))
         self.assertFalse(self.s.pending)
         self.s.run.assert_not_called()
+
+    async def test_same_effect_rearms_without_speaking_or_execing_twice(self):
+        self.s.accept(self.request)
+        await asyncio.sleep(0)
+        self.phase("close")
+        self.s.accept(self.request)
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.output("pcm")), 1)
+        self.assertEqual(len(self.output("action")), 1)
+        self.assertEqual(self.s.confirmation.id, self.token)
+        self.assertFalse(self.output("confirmation_text"))
 
     async def test_ordinary_speech_still_revokes_immediately(self):
         self.s.heard("start", "")

@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import replace
 
 from ..domain.actions import (
     Action,
@@ -12,48 +12,63 @@ from ..domain.actions import (
     Fill,
     Finish,
     Insert,
+    Key,
     Open,
     Overlay,
+    Plan,
     Play,
     Press,
     Revise,
     Round,
     Scan,
+    Scroll,
     Search,
+    SelectText,
+    StyleText,
     Track,
     TypeText,
     Wait,
 )
-from ..domain.annotations import resolve_overlay
-from ..domain.capabilities import PARENT_SERVICE, available
-from ..domain.context import Frame
+from ..domain.capabilities import PARENT_SERVICE, available, editor_command
+from ..domain.context import DispatchTiming, Frame, ViewportMove
 from ..domain.decisions import (
+    ButtonNotPosted,
     FieldNotPosted,
+    InputRefused,
     InvalidPlan,
     MissingTarget,
     NeedsEvidence,
+    PolicyDenied,
     Rejected,
     Uncertain,
     UnclearEdit,
+    UnclearGoal,
     UnconfirmedInsertion,
     UnverifiedPointer,
     UnverifiedReaction,
     ViewNotPosted,
 )
+from .candidates import OperationTable, range_editor
 from .intent import control_candidate, edit_mark
-from .scope import asks_for_instructions, may_have_more_steps, names_button
+from .scope import asks_for_guidance, asks_for_instructions, may_have_more_steps, names_button
 from .shortcuts import DirectChoices
 from .workflows.captions import acknowledge_edit, apply_change
+from .workflows.computer import Batch, run_computer
 from .workflows.context import Work
 from .workflows.delegation import anchors, current_board, delegate, manual_move
 from .workflows.direct_edits import direct_edit, remember_insertion, revision_for
 from .workflows.editing import (
+    SelectionView,
+    editor_review_frame,
     fields_arrived,
     focus_empty_field,
     insertion_complete,
     refresh_named_entry,
+    same_editor,
     verify_named_insertion,
+    wait_for_reviewed_range,
 )
+from .workflows.feedback import answer, status
 from .workflows.gestures import score_round
 from .workflows.navigation import (
     current_press,
@@ -64,128 +79,16 @@ from .workflows.navigation import (
     needs_follow_up,
     open_editor,
     open_result,
+    page_navigation,
+    recheck_button,
     result_page,
 )
+from .workflows.observation import Observation
+from .workflows.operations import RECENT_OPERATIONS, Progress, snapshot, verify
+from .workflows.outcomes import TurnGoal
 from .workflows.video import scan
 from .workflows.visual_links import visual_result
-from .workflows.windows import WindowRoute
-
-RECENT_OPERATIONS = 6
-
-
-@dataclass(slots=True)
-class Progress:
-    previous: tuple[str, dict] | None = None
-    repeats: int = 0
-
-    def check(self, image: str, data: dict) -> None:
-        if (
-            data["op"] in {"type", "fill", "insert", "revise"}
-            and self.previous
-            and self.previous[1] == data
-        ):
-            raise Rejected("Text input was already dispatched. Check the field before repeating it.")
-        if self.previous == (image, data):
-            self.repeats += 1
-            if self.repeats >= 2 or data["op"] in ("compose", "clock"):
-                raise Rejected("No visible progress. Inspect before retrying.")
-        else:
-            self.repeats = 0
-        self.previous = (image, data)
-
-
-def verify(action: Action, allowed: set[str], work: Work, frame: Frame | None) -> None:
-    if frame and not frame.foreground and isinstance(action, Overlay):
-        raise MissingTarget("Bring the window forward for annotations.")
-    if action.op not in allowed:
-        raise Rejected("Operation unavailable for this view or mode")
-    if isinstance(action, CanvasText) and (
-        not frame
-        or not frame.foreground
-        or not frame.image
-        or frame.app != "com.google.Chrome"
-        or work.desktop.service != "excalidraw"
-        or not work.settings.continuous
-    ):
-        raise Rejected("The drawing surface changed.")
-    if isinstance(action, Overlay):
-        resolve_overlay(work.state.marks, action)
-    if isinstance(action, Search) and "chrome" not in work.settings.applications:
-        raise Rejected("Chrome is unavailable")
-    if frame and not frame.same_surface(work.desktop.frame):
-        raise Rejected("Surface changed during inference. Please retry.")
-    if isinstance(action, Open) and action.target not in work.settings.applications:
-        raise Rejected("Application unavailable")
-    if isinstance(action, Press) and sum(c["id"] == action.id for c in work.desktop.controls) != 1:
-        raise Rejected("Control changed")
-    if isinstance(action, Revise) and revision_for(work, frame) != {
-        "id": action.id,
-        "before": action.before,
-    }:
-        raise Rejected("The prior insertion is no longer available.")
-    if isinstance(action, (Fill, Insert)):
-        role = "AXEmptyField" if isinstance(action, Fill) else "AXInsertField"
-        if any(
-            sum(c["id"] == entry.id and c["role"] == role for c in work.desktop.controls) != 1
-            for entry in (action.fields if isinstance(action, Fill) else [action])
-        ):
-            raise Rejected("Field changed. No text was dispatched.")
-
-
-def snapshot(work: Work, text: str, source: str, frame: Frame | None, allowed: set[str]) -> dict:
-    state = {
-        "available_ops": sorted(allowed),
-        "microphone_listening": work.ui.listening,
-        "current_request": text,
-        "source": source,
-        "recent_user_spans": list(work.state.spans)[-6:],
-        "preferences": [work.instructions, work.settings.instructions],
-        "memory": work.state.memory,
-        "recent_operations": list(work.state.history)[-RECENT_OPERATIONS:],
-        "marks": list(work.state.marks.values()),
-        "app": frame.app if frame and not frame.desktop else None,
-        "assisted_enabled": work.settings.assisted,
-        "time": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
-    }
-    if frame and frame.desktop:
-        state["empty_desktop"] = True
-        if frame.desktop_unavailable:
-            state["no_screen_image"] = True
-    if (
-        work.settings.continuous
-        and source in {"speech", "typed"}
-        and (allowed & {"open", "click", "key", "type", "press"})
-    ):
-        state["continuous"] = True
-    if "open" in allowed:
-        apps = work.settings.applications
-        state.update(applications=sorted(apps), controls=work.desktop.controls)
-        if "chrome" in apps:
-            state["default_browser"] = "chrome"
-        if work.desktop.service:
-            state["active_service"] = work.desktop.service
-            if (
-                state.get("continuous")
-                and frame
-                and frame.foreground
-                and frame.app == "com.google.Chrome"
-                and "scroll" in allowed
-            ):
-                state["routine_scroll_limit"] = 12
-    if frame and not frame.foreground:
-        state.update(
-            background=True, controls=work.desktop.controls, continuous=work.settings.continuous
-        )
-    if work.state.clarification and source in {"speech", "typed"}:
-        state["pending_question"] = work.state.clarification
-    if work.state.destination and "open" in allowed:
-        state["last_requested_destination"] = work.state.destination
-    if "captions" in allowed:
-        state["assistant_captions"] = work.state.captions.describe()
-        defaults = work.state.captions.reset_style().describe()
-        if state["assistant_captions"] != defaults:
-            state["caption_reset_result"] = defaults
-    return state
+from .workflows.windows import InputRecovery, WindowRoute
 
 
 async def direct_press(work: Work, text: str, source: str) -> bool:
@@ -202,17 +105,18 @@ async def direct_press(work: Work, text: str, source: str) -> bool:
     allowed = available(original.app, not work.settings.control, work.settings.assisted, source)
     if "press" not in allowed:
         return False
-    key = await control_candidate(work.models, text, work.desktop.controls)
+    nomination = await control_candidate(work.models, text, work.desktop.controls)
     work.ui.check_current()
-    if not key:
+    if not nomination:
         return False
+    key, scope = nomination
     action = Press(op="press", id=key)
     verify(action, allowed, work, original)
-    data = action.model_dump()
-    info = await work.desktop.dispatch(data, original)
-    work.state.history.append({"action": data, "receipt": info})
-    if work.desktop.timed_input:
-        await work.desktop.settle(original)
+    if not original.same_view(work.desktop.frame):
+        raise MissingTarget("The requested control changed.")
+    initial = Plan(alternatives=[action])
+    initial._goal = "gesture" if scope == "single" else "outcome"
+    await plan_steps(work, text, source, guide=False, initial=initial)
     return True
 
 
@@ -224,66 +128,174 @@ async def execute(
     route: WindowRoute | None = None,
     *,
     direct: DirectChoices | None = None,
+    candidate: Batch | None = None,
 ) -> None:
     """Route from live intent. Unaddressed and quoted input never enters planning."""
+    if source in {"typed", "speech"}:
+        work.state.unresolved_read = None
+    previous = work.state.history[-1] if work.state.history else None
     try:
+        computer = (
+            work.computer
+            and work.settings.control
+            and work.settings.continuous
+            and source in {"speech", "typed"}
+            and intent in {"command", "navigate", "launch", "clarify"}
+            and not asks_for_guidance(text)
+        )
         if route:
+            if computer and route.visibility == "prefer":
+                route.visibility = "present"
             intent = await route.bind(work, intent)
-        await _execute(work, text, source, intent, direct)
-    except (UnverifiedReaction, MissingTarget) as problem:
+            if route.choice not in {"", "ask", "none"} and intent == "command":
+                work = replace(work, visibility=route.visibility)
+                if not route.frame.same_surface(work.desktop.frame):
+                    direct = None
+        if computer:
+            work.state.spans.append({"source": source, "text": text, "turn": work.ui.turn})
+            work.state.delegation = ""
+            await run_computer(work, text, source, intent, route, direct, candidate)
+            return
+        if route and route.previous_read and route.distinction == "position" and intent == "read":
+            work.state.spans.append({"source": source, "text": text, "turn": work.ui.turn})
+            await answer(work, text, source, screen=True, previous_read=route.previous_read)
+            return
         if (
-            (not work.settings.continuous and not route)
-            or source not in {"speech", "typed"}
+            route
+            and route.page_intent
+            and intent == "command"
+            and source in {"typed", "speech"}
+            and not work.state.clarification
+        ):
+            work.state.spans.append({"source": source, "text": text, "turn": work.ui.turn})
+            await page_navigation(work, text, route.frame, route.page_intent)
+            return
+        if (
+            route
+            and route.document_intent
+            and intent == "command"
+            and source in {"typed", "speech"}
+            and not work.state.clarification
+        ):
+            current = await route.document_frame(work)
+            if route.document_intent == "other_style" and current.controls_incomplete:
+                # A different style or a bare selection would be the wrong effect.
+                work.desktop.metric("goal_blocked", 1)
+                status(work, text, formatting=True)
+                return
+            if proposal := route.document_action(work):
+                work.state.spans.append({"source": source, "text": text, "turn": work.ui.turn})
+                if isinstance(proposal, (Key, Scroll)) and route.frame.app != "com.google.Chrome":
+                    await route.move(work, proposal)
+                    return
+                if (
+                    route.frame.document_focus
+                    and route.edit_scope
+                    and isinstance(proposal, (TypeText, SelectText, StyleText))
+                    and route.document_intent != "select_read"
+                ):
+                    await route.edit(work, proposal, text)
+                    return
+                plan = Plan(alternatives=[proposal])
+                if not isinstance(proposal, SelectText) or not proposal.then:
+                    plan._goal = "gesture"
+                await plan_steps(work, text, source, guide=False, initial=plan)
+                return
+            if route.frame.document_focus:
+                # Losing a resolved editor never authorizes a different gesture.
+                raise MissingTarget("The requested document operation is unavailable.")
+        if route and route.operation and intent == "command" and source in {"typed", "speech"}:
+            work.state.spans.append({"source": source, "text": text, "turn": work.ui.turn})
+            await route.operate(work)
+            return
+        await _execute(work, text, source, intent, direct)
+    except (UnverifiedReaction, MissingTarget, ViewNotPosted, UnverifiedPointer, InvalidPlan) as problem:
+        if (
+            source not in {"speech", "typed"}
             or intent in {"ignore", "content", "stop", "cancel"}
             or work.state.delegation
         ):
             raise
-        # No resumption of the plan that generated the uncertain effect.
-        # The only permitted response is a reviewed, local follow-up question.
         work.ui.check_current()
-        verification = "missing_target"
-        if intent in {"up", "down", "left", "right"}:
-            verification = "missing_game"
-        elif route and route.choice == "ask":
-            verification = "ambiguous_window"
-        if isinstance(problem, UnverifiedReaction):
-            verification = "unconfirmed_input"
+        uncertain = isinstance(problem, UnverifiedReaction)
+        work.desktop.metric("effect_unknown" if uncertain else "goal_blocked", 1)
+        ambiguous = bool(route and route.choice == "ask")
+        if ambiguous:
+            if intent == "read" and route:
+                work.state.unresolved_read = (text, route.entries, time.monotonic() + 30)
+            work.desktop.metric("window_ambiguous", 1)
+        if uncertain:
             if work.state.spans and work.state.spans[-1]["turn"] == work.ui.turn:
                 work.state.spans[-1]["unconfirmed_operation"] = True
-            if work.state.history:
+            if work.state.history and work.state.history[-1] is not previous:
                 work.state.history[-1]["unconfirmed_operation"] = True
-        await _ask_about_progress(work, text, source, verification)
+        status(work, text, ambiguous=ambiguous, uncertain=uncertain)
 
 
-async def _ask_about_progress(work: Work, text: str, source: str, verification: str) -> None:
-    previous = work.state.clarification
-    state = {
-        "source": source,
-        "current_request": text,
-        "available_ops": ["ask"],
-        "verification": verification,
-    }
-    if previous:
-        state["pending_question"] = previous
-    if verification == "unconfirmed_input" and work.state.history:
-        # A click on a search result and a later click in the destination
-        # are distinct effects. Never describe the latter as already attempted.
-        record = work.state.history[-1]
-        if record.get("unconfirmed_operation"):
-            state["attempted_step"] = record.get("stage") or record["action"]["op"]
-    plan = await work.models.reason(state, "", mode="guide", effort=work.settings.effort)
+async def _initialize_field(work: Work, text: str, source: str, direct: DirectChoices) -> None:
+    """Open one locally registered editor and bind a single edit to newly exposed fields."""
+    desktop = work.desktop
+    before = direct.frame
+    destination = direct.editor_destination
+    parent = PARENT_SERVICE.get(destination)
+    if (
+        not parent
+        or destination not in work.settings.applications
+        or not before.same_surface(desktop.frame)
+        or desktop.service != parent
+        or desktop.editor
+        or desktop.modal_active
+        or work.state.clarification
+    ):
+        raise MissingTarget("The original page is no longer ready for a new item.")
+    previous = {c["label"].strip().casefold() for c in desktop.controls if c["role"].endswith("Field")}
+    desktop.metric("form_init", 1)
+    await open_editor(work, text, Open(op="open", target=destination), before, initialize=True)
     work.ui.check_current()
-    if len(plan.alternatives) != 1 or plan.alternatives[0].op != "ask":
-        raise Rejected("Please check what changed before continuing.")
-    question = await work.models.select(plan, state, "")
+    # The opening receipt cannot supply a target for the next effect.
+    await desktop.visible_controls(budget=0.65)
     work.ui.check_current()
-    if question.op != "ask":
-        raise Rejected("Please check what changed before continuing.")
-    work.state.ask(text, plan.say, previous)
-    work.ui.reply(plan.say, spoken=work.settings.voice and not work.state.captions.text_only)
-    if work.state.captions.enabled:
-        work.ui.emit("overlay", marks=work.state.caption_reply(plan.say))
-    work.ui.emit("question")
+    frame = desktop.frame
+    if (
+        not frame
+        or not frame.continues(before)
+        or frame.same_view(before)
+        or desktop.modal_active
+        or desktop.service != parent
+        or frame.controls_incomplete
+    ):
+        raise MissingTarget("Check the newly opened editor.")
+    new = [
+        c
+        for c in desktop.controls
+        if c["role"].endswith("Field") and c["label"].strip().casefold() not in previous
+    ]
+    if not desktop.editor and len(new) < 2:
+        raise MissingTarget("The new editor has no verifiable fields.")
+    table = OperationTable.build(text, frame, new, None)
+    if not table or not table.fields:
+        raise MissingTarget("The new editor has no eligible fields.")
+    desktop.metric("form_verified", 1)
+    questions = {}
+    table.include(text, {}, questions)
+    votes = await work.models.ask(
+        {
+            "request": text,
+            "elements": table.elements(),
+            "completed": "A new blank editor is open. Identify the field named in the request and the value to enter.",
+        },
+        {k: questions[k] for k in ("table_field", "table_literal")},
+    )
+    work.ui.check_current()
+    action = table.field_edit(votes)
+    if not isinstance(action, (Fill, Insert)):
+        raise MissingTarget("Which field in the new editor should I use?")
+    proposal = DirectChoices(frame, {}, None, action=action, table=table, initialize=True)
+    ready = await proposal.for_review(desktop)
+    work.ui.check_current()
+    if not ready or desktop.service != parent:
+        raise MissingTarget("The new field changed before review.")
+    await plan_steps(work, text, source, guide=False, initial=Plan(alternatives=[action]), table=ready)
 
 
 async def _execute(
@@ -299,6 +311,9 @@ async def _execute(
     if intent == "cancel":
         work.state.clarification = None
         work.state.task_window = None
+        work.state.subject = None
+        work.state.screen_answer = None
+        work.state.viewport = None
         work.state.destination = ""
         work.state.delegation = ""
         work.state.memory = ""
@@ -306,7 +321,14 @@ async def _execute(
         return
     if source != "proactive":
         work.state.spans.append({"source": source, "text": text, "turn": work.ui.turn})
-    if source in {"speech", "typed"} and intent != "content" and asks_for_instructions(text):
+    if intent in {"chat", "read"}:
+        await answer(work, text, source, screen=intent == "read")
+        return
+    if (
+        source in {"speech", "typed"}
+        and intent != "content"
+        and (intent == "guide" or asks_for_guidance(text))
+    ):
         work.state.delegation = ""
         await plan_steps(work, text, source, guide=True)
         return
@@ -336,8 +358,11 @@ async def _execute(
         and not guide
         and work.settings.continuous
         and source in {"typed", "speech"}
-        and not work.state.clarification
+        and (not work.state.clarification or direct.new_edit and isinstance(direct.action, SelectText))
     ):
+        if direct.initialize and intent == "command":
+            await _initialize_field(work, text, source, direct)
+            return
         if intent == "launch":
             if isinstance(direct.action, Open):
                 work.desktop.metric("direct_launch", 1)
@@ -347,6 +372,77 @@ async def _execute(
             # same questions a second time or upload the current document.
             work.desktop.metric("direct_launch_fallback", 1)
             intent = "resolve_launch"
+        elif (
+            intent == "command"
+            and direct.inspect_buttons
+            and work.visual_decisions
+            and direct.current(work.desktop)
+        ):
+            # Current labels are shown only in the live, committed visual review.
+            options = [
+                Press(op="press", id=c["id"]) for c in work.desktop.controls if c["role"] == "AXButton"
+            ]
+            candidate = Plan(alternatives=options, more=True)
+            candidate._goal = "outcome"
+            work.desktop.metric("indexed_buttons", 1)
+            await plan_steps(work, text, source, guide=False, initial=candidate, table=direct)
+            return
+        elif (
+            intent == "command"
+            and direct.table
+            and isinstance(direct.action, (Fill, Insert, Key, SelectText))
+        ):
+            action = direct.action
+            tool = isinstance(action, Key)
+            if tool and direct.table.traversal:
+                # Move the existing browser scan fence ahead of binding. A
+                # repaint can arrive just before the instruction vote returns.
+                # Do not acquire a second scan budget in plan_steps.
+                if (
+                    work.settings.continuous
+                    and source in {"typed", "speech"}
+                    and direct.frame.app == "com.google.Chrome"
+                    and direct.frame.same_surface(work.desktop.frame)
+                    and (action.origin or direct.table.pending_focus)
+                    and not work.desktop.frame.controls_incomplete
+                    and work.desktop.frame.control_revision is None
+                    and not work.desktop.controls
+                ):
+                    await work.desktop.visible_controls()
+                    work.ui.check_current()
+                if direct.focus_revision is not None:
+                    direct.bind_pending_focus(work.desktop, text, direct.focus_revision)
+                    action = direct.action
+            ready = (
+                await direct.for_review(work.desktop)
+                if not tool or action.origin or work.visual_decisions
+                else None
+            )
+            work.ui.check_current()
+            if ready:
+                work.desktop.metric("table_candidate", 1)
+                if isinstance(action, SelectText):
+                    work.desktop.metric("text_plan_nominated", 1)
+                    if direct.new_edit:
+                        # Keep uncertain prior receipts. This request was
+                        # independently classified as a self-contained edit.
+                        work.state.clarification = None
+                        work.desktop.metric("fresh_edit", 1)
+                candidate = Plan(alternatives=[action])
+                # One supported command can still describe a result. Only
+                # the independent review can classify it as a gesture.
+                if tool and direct.table.traversal:
+                    work.desktop.metric("navigation_candidate", 1)
+                    candidate._goal = "gesture"
+                if tool and (direct.outcome or direct.tool_goal):
+                    candidate._goal = "outcome" if direct.outcome else direct.tool_goal
+                    if direct.tool_goal:
+                        work.desktop.metric("tool_goal_combined", 1)
+                await plan_steps(work, text, source, guide=False, initial=candidate, table=ready)
+                return
+            work.desktop.metric("table_stale", 1)
+            if direct.table.traversal and isinstance(action, Key):
+                raise MissingTarget("The form changed before navigation.")
         elif intent == "command" and isinstance(direct.action, Press):
             # This vote used only the user's label, never screen coordinates
             # or pixels. An animation can invalidate the scan while Jev works.
@@ -370,12 +466,13 @@ async def _execute(
                 verify(action, available(frame.app, False, work.settings.assisted, source), work, frame)
                 work.ui.check_current()
                 work.desktop.metric("direct_button", 1)
-                work.state.insertion = None
-                info = await work.desktop.dispatch(action.model_dump(), frame, routine=True)
-                work.state.history.append({"action": action.model_dump(), "receipt": info})
-                if work.desktop.timed_input:
-                    await work.desktop.settle(frame)
-                work.state.memory = ""
+                candidate = Plan(alternatives=[action])
+                candidate._goal = "outcome" if direct.outcome else "gesture"
+                # The explicit one-gesture shortcut has already been scoped.
+                # Dialog effects and outcomes require independent visual review.
+                if not direct.outcome and not direct.button.get("modal"):
+                    candidate._routine = candidate.alternatives[0]
+                await plan_steps(work, text, source, guide=False, initial=candidate)
                 return
             work.desktop.metric("direct_button_fallback", 1)
     if (
@@ -399,10 +496,36 @@ async def _execute(
             intent = "navigate"
     if not guide and source in {"typed", "speech"} and await direct_press(work, text, source):
         return
-    await plan_steps(work, text, source, guide, intent=intent)
+    await plan_steps(
+        work,
+        text,
+        source,
+        guide,
+        intent=intent,
+        table=direct if direct and direct.table else None,
+        instruction=direct if intent == "command" else None,
+    )
 
 
-async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent="command") -> None:
+async def plan_steps(
+    work: Work,
+    text: str,
+    source: str,
+    guide: bool,
+    *,
+    intent="command",
+    initial: Plan | None = None,
+    table: DirectChoices | None = None,
+    instruction: DirectChoices | None = None,
+) -> None:
+    initialized = bool(table and table.initialize)
+    traversal = bool(
+        table
+        and table.table
+        and table.table.traversal
+        and initial
+        and isinstance(initial.alternatives[0], Key)
+    )
     proactive = source == "proactive"
     progress = Progress()
     opened_views: set[str] = set()
@@ -413,20 +536,71 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
     corrected_format = False
     label_posted = False
     consecutive_waits = 0
+    last_input: DispatchTiming | None = None
+    wait_result: str | None = None
     observed_input: Frame | None = None
+    goal = TurnGoal(initial._goal if initial else None)
+    recovery = InputRecovery()
+    preflight: tuple[Frame, Action] | None = None
+    selected: SelectText | None = None
+    selected_view: SelectionView | None = None
     answered = work.state.clarification if source in {"typed", "speech"} else None
+
+    async def recover(before: Frame | None, reason: str = "") -> bool:
+        nonlocal initial, table, observed_input
+        current = work.desktop.frame
+        if (
+            guide
+            or initialized
+            or traversal
+            or not before
+            or not current
+            or selected
+            or preflight
+            or goal.approval
+            or source not in {"typed", "speech"}
+            or not work.settings.continuous
+            or not work.visibility
+            or before.target != work.state.task_window
+            or (not reason and not current.rebound(before, work.ui.turn))
+        ):
+            return False
+        fresh = await recovery.refresh(work, before, reason=reason, until=goal.deadline)
+        if goal.surface and (
+            not goal.surface.same_surface(fresh) or fresh.surface_seq > goal.surface.seq
+        ):
+            goal.rebind(fresh, work.desktop.controls)
+        initial = table = observed_input = None
+        return True
+
     for step in range(1 if proactive else work.max_steps):
         work.ui.check_current()
+        recovery.check()
         frame = work.desktop.frame
+        work.desktop.metric("turn_step", step + 1)
+        if goal.surface and not goal.surface.same_surface(frame):
+            if await recover(goal.surface):
+                frame = work.desktop.frame
+        goal.check(frame)
         if (
             not guide
             and frame
-            and (frame.app == "com.google.Chrome" or not frame.foreground)
+            and not (traversal and not step)
+            and (frame.app == "com.google.Chrome" or not frame.foreground or goal.surface or selected)
             and work.settings.continuous
             and (step or intent == "command")
             and source in {"typed", "speech"}
         ):
-            if navigation_progress in {"opened_result", "activated_button"} or (
+            if goal.surface and navigation_progress == "activated_button":
+                # The first transition can expose an unmarked prompt late.
+                # On return we need a current scan, not another new button.
+                if goal.inspect_first(work.desktop.controls):
+                    await work.desktop.visible_controls(budget=0.35)
+                else:
+                    await work.desktop.visible_controls(
+                        budget=0.45, after_buttons=goal.previous_buttons | goal.consumed, quiet=0.12
+                    )
+            elif navigation_progress in {"opened_result", "activated_button"} or (
                 frame.foreground and not work.desktop.controls and work.desktop.editor
             ):
                 await work.desktop.visible_controls(budget=1.0)
@@ -434,8 +608,21 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                 await work.desktop.visible_controls()
             work.ui.check_current()
             if not frame.same_surface(work.desktop.frame):
-                raise Rejected("Window changed during control discovery.")
+                if not await recover(frame):
+                    raise Rejected("Window changed during control discovery.")
             frame = work.desktop.frame
+            goal.check(frame)
+        if (
+            frame
+            and not frame.foreground
+            and (
+                work.visibility == "present"
+                or work.visibility == "prefer"
+                and not any(c["role"] == "AXButton" for c in work.desktop.controls)
+            )
+        ):
+            if await recover(frame, "background"):
+                frame = work.desktop.frame
         image = frame.image if frame else ""
         allowed = available(frame.app if frame else None, guide, work.settings.assisted, source)
         if frame and frame.desktop:
@@ -464,7 +651,29 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                 allowed.add("insert")
                 if not step and intent == "command" and revision_for(work, frame):
                     allowed.add("revise")
+        if preflight:
+            original, gesture = preflight
+            if not original.same_surface(frame) or time.monotonic() - original.received >= 12:
+                raise MissingTarget("Text target verification expired.")
+            allowed &= {gesture.op, "ask", "fail"}
+        if selected:
+            if not selected_view:
+                raise MissingTarget("The selection is unavailable.")
+            selected_view.check(work, frame)
+            allowed = {"style_text"}
         state = snapshot(work, text, source, frame, allowed)
+        if answered:
+            state["pending_question"] = answered
+        if selected:
+            state.update(verified_literal=selected.text, requested_style=selected.then.model_dump())
+        elif goal.surface:
+            goal.resume(state, work.desktop)
+            if navigation_progress == "activated_button" and goal.inspect_first(work.desktop.controls):
+                if await goal.complete(work, state, frame):
+                    work.state.memory = ""
+                    return
+                await goal.distinguish_step(work, state, frame)
+            goal.constrain(state, allowed)
         if (
             consecutive_waits >= 2
             and state.get("continuous")
@@ -480,7 +689,7 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             state["reinspected"] = True
         if navigation_progress:
             state["navigation_progress"] = navigation_progress
-            if navigation_progress == "activated_button" and activated_labels:
+            if navigation_progress == "activated_button" and activated_labels and not goal.surface:
                 state["activated_labels"] = list(activated_labels)
             if navigation_progress == "opened_result":
                 # The click already happened. Neither loading nor absent AX
@@ -492,8 +701,6 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             navigation_progress = ""
         if "revise" in allowed:
             state["revisable"] = revision_for(work, frame)
-        if answered:
-            state["pending_question"] = answered
         if not step and intent == "clarify":
             allowed = {"ask"}
             state = {
@@ -508,7 +715,7 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             # not upload its pixels or controls for an unrelated voice request.
             allowed &= {"search", "open", "ask", "done"}
             if intent == "resolve_launch":
-                allowed = {"open", "ask"}
+                allowed = {"open", "fail"}
             state = {
                 k: state[k]
                 for k in (
@@ -519,6 +726,7 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                     "preferences",
                     "pending_question",
                     "last_requested_destination",
+                    "selected_window",
                     "active_service",
                 )
                 if k in state
@@ -527,39 +735,99 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             if intent == "resolve_launch":
                 state["resolve_launch"] = True
             image = ""
-        quick = None
-        if not step and intent == "command" and allowed.intersection({"fill", "insert"}):
+        quick = initial if initial and isinstance(initial.alternatives[0], (Fill, Insert)) else None
+        if initialized:
+            state["new_editor"] = True
+        if traversal:
+            state["field_navigation"] = (
+                "Verified ordinary focused form field, collapsed caret, no popup or completion."
+                if table.table.tab_origin
+                else "visual"
+            )
+        if table and not step:
+            if table.inspect_buttons:
+                state["indexed_buttons"] = True
+            if not initial:
+                work.desktop.metric("table_fallback", 1)
+            elif not table.current(work.desktop):
+                raise MissingTarget("The workspace changed before review.")
+        if (
+            (not table or not table.table or not table.table.fields)
+            and not initial
+            and not step
+            and intent == "command"
+            and allowed.intersection({"fill", "insert"})
+        ):
             quick = await direct_edit(work, state)
             work.ui.check_current()
         continuation = None
         phase = state.get("navigation_progress")
         if phase and not state.get("reinspected"):
+            prompt = (
+                Observation.capture(work.desktop, frame)
+                if phase == "activated_button" and goal.surface and frame and state.get("new_buttons")
+                else None
+            )
             try:
-                continuation = await landing_button(work, state)
+                continuation = await landing_button(work, state, goal)
             except MissingTarget:
                 # The choice had no effect. A disappearing control is a reason
-                # to inspect the latest image with Terra, not a user ambiguity.
+                # to inspect the latest evidence before involving the user.
                 work.ui.check_current()
                 if not frame or not frame.same_surface(work.desktop.frame) or step + 1 >= work.max_steps:
                     raise
                 navigation_progress = phase
-                reinspected = True
                 work.desktop.metric("evidence_refreshed", 1)
+                if prompt:
+                    work.desktop.metric("dialog_invalidated", 1)
+                    if await goal.refresh_prompt(work, prompt):
+                        continue
+                reinspected = True
                 continue
         if continuation == "stop":
             work.state.memory = ""
             return
+        if (
+            not continuation
+            and goal.surface
+            and not selected
+            and await goal.complete(work, state, frame)
+        ):
+            work.state.memory = ""
+            return
+        if goal.incomplete and goal.incomplete.same_view(frame):
+            # The comparison may have happened after the menu was built.
+            allowed.discard("done")
+            state["available_ops"] = [op for op in state["available_ops"] if op != "done"]
+            state["inconclusive_result"] = True
         link = None
         if frame and not guide and state.get("navigation_progress") == "searched":
             link = await visual_result(work, state, frame)
             work.ui.check_current()
             if link:
                 work.desktop.metric("search_visual_link", 1)
-        plan = quick or continuation or link
+        plan = (
+            Plan(alternatives=[selected.then]) if selected else initial or quick or continuation or link
+        )
+        if plan and plan._goal:
+            goal.scope = goal.scope or plan._goal
+        refreshed_editor = None
+        needs_review_frame = not plan or (plan is quick and not initial)
+        if (initialized or traversal) and not plan:
+            raise MissingTarget("The selected field could not be verified.")
         if not plan:
+            planning = state
+            if wait_result:
+                planning = state | {"wait_result": wait_result}
+                wait_result = None
+            if image and frame and not guide and isinstance(last_input, DispatchTiming):
+                elapsed = last_input.elapsed_ms(frame)
+                if elapsed is not None:
+                    planning = planning | {"capture_after_input_ms": elapsed}
+                    work.desktop.metric("capture_after_input_ms", elapsed)
             try:
                 plan = await work.models.reason(
-                    state, image, mode="guide" if guide else "mac", effort=work.settings.effort
+                    planning, image, mode="guide" if guide else "mac", effort=work.settings.effort
                 )
             except InvalidPlan:
                 work.ui.check_current()
@@ -579,19 +847,51 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                 work.desktop.metric("plan_correction", 1)
                 async with asyncio.timeout(4):
                     plan = await work.models.reason(
-                        state | {"correct_plan_format": True}, image, mode="mac", effort="none"
+                        planning | {"correct_plan_format": True}, image, mode="mac", effort="none"
                     )
                 work.ui.check_current()
                 if not frame.same_view(work.desktop.frame):
                     raise Rejected("The view changed before the corrected step was ready.") from None
+        # A guide turn cannot enter action selection, including a mixed plan
+        # containing a valid overlay alongside an unavailable desktop action.
+        if guide and any(option.op not in allowed for option in plan.alternatives):
+            raise Rejected("Operation unavailable for this view or mode")
+        if needs_review_frame:
+            # Planning can span several paints. Retain only a scoped verb or
+            # literal, never a vote or a point, and review the current view once.
+            work.ui.check_current()
+            if not step and not guide and not reinspected and frame and image:
+                refreshed_editor = await editor_review_frame(work, state, frame, plan)
+                if refreshed_editor:
+                    frame, image = refreshed_editor, refreshed_editor.image
+                    state = state | {"controls": work.desktop.controls}
+                    literal = plan is quick
+                    plan = Plan(alternatives=plan.alternatives, more=plan.more)
+                    if literal:
+                        quick = plan
+                    work.desktop.metric("editor_plan_refreshed", 1)
         work.ui.check_current()
+        if frame and not frame.same_surface(work.desktop.frame) and await recover(frame):
+            navigation_progress = state.get("navigation_progress", "")
+            continue
+        if (
+            goal.incomplete
+            and len(plan.alternatives) == 1
+            and plan.alternatives[0].op == "done"
+            and goal.incomplete.same_view(frame)
+        ):
+            # Completion on this exact view already failed independent
+            # verification. Do not review an impossible claim as a reply.
+            raise UnverifiedReaction("The requested result is still unverified.")
         if state.get("resolve_launch") and (
             len(plan.alternatives) != 1
-            or plan.alternatives[0].op not in allowed
+            or not isinstance(plan.alternatives[0], Open)
+            or plan.alternatives[0].target == "photobooth"
             or plan.more
-            or (isinstance(plan.alternatives[0], Open) and plan.alternatives[0].target == "photobooth")
+            or plan.say
         ):
-            raise Rejected("Please specify the app or view to open.")
+            # This route only resolves an application. No personal detail is missing.
+            raise MissingTarget("No verified launch destination.")
         if state.get("navigation_only") and plan.alternatives[0].op == "done":
             continue
         if intent == "clarify" and (len(plan.alternatives) != 1 or plan.alternatives[0].op != "ask"):
@@ -613,6 +913,7 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             continue
         if (
             observed_input
+            and not goal.surface
             and observed_input.same_view(frame)
             and plan._reasoned
             and not plan.say
@@ -631,10 +932,78 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             work.desktop.metric("silent_finish", 1)
             return
         observed_input = None
+        reviewed_table = table if initial is plan else None
+        preselected = (initial is plan or continuation is plan) and plan._routine is plan.alternatives[0]
+        # The first live review explicitly covered literal, direction and
+        # style. The host consumes a one-use proof for that exact nested effect.
+        if selected and selected_view and selected_view.local_review(work, frame):
+            plan._routine = plan.alternatives[0]
+            preselected = True
+            work.desktop.metric("style_review_local", 1)
+        indexed_binding = (
+            Observation.capture(work.desktop, frame) if state.get("indexed_buttons") else None
+        )
+        edit_binding = None
+        proposed = plan.alternatives[0]
+        button_binding = None
+        if (
+            isinstance(proposed, Press)
+            and not step
+            and not plan.say
+            and not answered
+            and not phase
+            and frame
+            and frame.foreground
+            and frame.same_view(work.desktop.frame)
+            and work.visual_decisions
+            and len(plan.alternatives) == 1
+            and work.desktop.modal_active is not True
+            and not any(c.get("modal") for c in work.desktop.controls)
+        ):
+            button_binding = Observation.capture(work.desktop, frame)
+        if (
+            isinstance(proposed, SelectText)
+            and proposed.then
+            and not guide
+            and frame
+            and frame.foreground
+            and work.visual_decisions
+            and state.get("continuous")
+            and not state.get("pending_question")
+            and not goal.surface
+            and range_editor(state.get("controls", ()))
+        ):
+            edit_binding = Observation.capture(work.desktop, frame)
+        initial = None
+        if (
+            not goal.scope
+            and not guide
+            and source in {"typed", "speech"}
+            and not state.get("background")
+            and not phase
+        ):
+            if (
+                not step
+                and instruction
+                and not answered
+                and work.settings.continuous
+                and plan._reasoned
+                and len(plan.alternatives) == 1
+                and instruction.requires_result(work.desktop, proposed)
+            ):
+                # The goal is independent of the proposed method. Still
+                # require the full live review, scope and native preflight.
+                goal.scope = "outcome"
+                work.desktop.metric("goal_intent_reused", 1)
+            else:
+                state["assess_goal"] = True
         try:
-            action = await work.models.select(
-                plan, state | {"literal_edit": True} if quick is plan else state, image
-            )
+            if preselected:
+                action = plan.alternatives[0]
+            else:
+                action = await work.models.select(
+                    plan, state | {"literal_edit": True} if quick is plan else state, image
+                )
         except NeedsEvidence:
             # This branch is exclusively pre-dispatch. Never repeat an input
             # or reuse a selection, authorization or reply from the old view.
@@ -648,6 +1017,15 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             navigation_progress = state.get("navigation_progress", "")
             work.desktop.metric("evidence_refreshed", 1)
             continue
+        except UnclearGoal:
+            work.desktop.metric("goal_scope_missing", 1)
+            raise
+        except MissingTarget:
+            work.desktop.metric("goal_target_missing", 1)
+            raise
+        except PolicyDenied:
+            work.desktop.metric("goal_denied", 1)
+            raise
         except UnverifiedPointer:
             # No annotation has been shown. On a how-to turn the explanation
             # can survive a missed pointer, never an explicit safety refusal.
@@ -672,35 +1050,78 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                 raise Rejected("Please clarify the control you want help with.") from None
             action = await work.models.select(plan, state, image)
         except UnclearEdit:
+            if initialized or reviewed_table:
+                raise MissingTarget("Check the requested field and literal.") from None
             if quick is not plan:
                 raise
             work.ui.check_current()
             work.desktop.metric("direct_edit_fallback", 1)
+            reviewed_table = None
             plan = await work.models.reason(state, image, mode="mac", effort=work.settings.effort)
             work.ui.check_current()
             action = await work.models.select(plan, state, image)
-        except Uncertain:
-            if "ask" not in allowed or any(a.op == "ask" for a in plan.alternatives):
-                raise
-            # The rejected proposal is never retried. Only a question can
-            # leave this branch, even if a provider returns a different verb.
-            work.ui.check_current()
-            clarification = {
-                k: state[k]
-                for k in ("source", "current_request", "memory", "pending_question")
-                if k in state
-            }
-            clarification.update(available_ops=["ask"], needs_clarification=True)
-            plan = await work.models.reason(clarification, "", mode="guide", effort=work.settings.effort)
-            work.ui.check_current()
-            if len(plan.alternatives) != 1 or plan.alternatives[0].op != "ask":
-                raise Rejected("Please clarify the next step.") from None
-            allowed = {"ask"}
-            action = await work.models.select(plan, clarification, "")
+        except Uncertain as exc:
+            # No operational follow-up can supply missing evidence for this proposal.
+            raise MissingTarget("Could not establish a supported operation.") from exc
         work.ui.check_current()
         if proactive and (not frame or not frame.same_view(work.desktop.frame)):
             return
         stage = state.get("navigation_progress")
+        if (
+            frame
+            and not frame.same_surface(work.desktop.frame)
+            and not plan._approval
+            and await recover(frame)
+        ):
+            navigation_progress = stage or ""
+            continue
+        goal.check_replay(action)
+        if indexed_binding and not indexed_binding.current(work.desktop):
+            raise MissingTarget("The button inventory changed before dispatch.")
+        scope = state.get("shortcut_scope")
+        if frame and editor_command(scope, action):
+            if (
+                not step
+                and not reinspected
+                and work.max_steps > 1
+                and not guide
+                and work.visual_decisions
+                and frame.foreground
+                and work.settings.continuous
+                and not plan.say
+                and plan._routine is action
+                and not plan._approval
+                and (goal.scope or plan._goal) in {"gesture", "outcome"}
+                and frame.same_surface(work.desktop.frame)
+                and not frame.same_view(work.desktop.frame)
+                and time.monotonic() - frame.received < 12
+            ):
+                # No proposal has crossed the adapter. Retain only the requested
+                # tool, recheck the workspace and require a new visual decision.
+                await work.desktop.visible_controls(budget=0.35)
+                work.ui.check_current()
+                if (
+                    work.desktop.frame
+                    and work.desktop.frame.continues(frame)
+                    and same_editor(work.desktop, state, action)
+                ):
+                    initial = Plan(alternatives=[action])
+                    initial._goal = goal.scope or plan._goal
+                    table = None
+                    reinspected = True
+                    work.desktop.metric("workspace_refreshed", 1)
+                    continue
+            if work.desktop.shortcut_scope != scope or not frame.same_view(work.desktop.frame):
+                raise MissingTarget("The active editor changed before dispatch.")
+        if refreshed_editor and isinstance(action, (Key, SelectText)):
+            current = work.desktop.frame
+            if (
+                not refreshed_editor.same_surface(current)
+                or current.surface_seq > refreshed_editor.seq
+                or time.monotonic() - refreshed_editor.received >= 12
+                or not same_editor(work.desktop, state, action)
+            ):
+                raise MissingTarget("The refreshed editor changed during review.")
         if frame and isinstance(action, Press) and not work.desktop.controls:
             await work.desktop.visible_controls(budget=0.6)
             work.ui.check_current()
@@ -708,6 +1129,8 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             frame
             and isinstance(action, Press)
             and plan._routine is action
+            and goal.scope != "outcome"
+            and plan._goal != "outcome"
             and not plan.say
             and not guide
         ):
@@ -730,15 +1153,114 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
             # pixels. Do not carry a point, authorization or reply forward.
             if not frame.same_surface(work.desktop.frame):
                 raise MissingTarget("The navigation window changed.")
+            goal.restrict(plan._approval)
             refreshed.add(stage)
             navigation_progress = stage
             work.desktop.metric("navigation_refreshed", 1)
             continue
+        goal.review(plan, action, frame, work.desktop)
         if link and plan is link and not frame.same_view(work.desktop.frame):
             raise MissingTarget("The search result moved before review finished.")
+        if isinstance(action, (SelectText, StyleText)):
+            # Dispatch can await a blinking caret, but only the identical reviewed
+            # pixels on this uninterrupted surface may reach the native gate.
+            if not frame or not frame.same_surface(work.desktop.frame):
+                raise MissingTarget("The editor changed before review completed.")
+            if isinstance(action, SelectText):
+                prior = work.state.screen_answer
+                readback = prior.resolve(work.desktop.frame) if prior and not action.then else None
+                if (action.text not in text and action.text != readback) or (
+                    action.then and step + 1 >= work.max_steps
+                ):
+                    raise MissingTarget("Exact text requires a verifiable request.")
+                plan.more = action.then is not None
+            elif not selected or selected.then != action or not selected_view:
+                raise MissingTarget("The exact selection is no longer available.")
+            else:
+                selected_view.check(work, work.desktop.frame)
         if action.op in allowed and isinstance(action, (Fill, Insert, Revise)):
             await work.desktop.visible_controls()
             work.ui.check_current()
+            if (
+                frame
+                and not frame.same_surface(work.desktop.frame)
+                and not plan._approval
+                and await recover(frame)
+            ):
+                navigation_progress = stage or ""
+                continue
+        if (
+            reviewed_table
+            and quick is plan
+            and plan._routine is action
+            and action is reviewed_table.action
+            and not plan.more
+            and not plan.say
+            and not plan._approval
+            and (isinstance(action, Fill) or (isinstance(action, Insert) and reinspected))
+            and (
+                frame == reviewed_table.frame
+                or (frame.same_view(reviewed_table.frame) and frame.same_form(reviewed_table.frame))
+            )
+            and reviewed_table.same_repainted_field(work.desktop)
+        ):
+            # Keep the original reviewed snapshot and deadline. An insertion
+            # already had a second review. Only the native gate can validate
+            # its original pixels or the original focused caret after a blink.
+            work.desktop.metric(
+                "empty_field_revalidated" if isinstance(action, Fill) else "insertion_revalidated", 1
+            )
+        elif reviewed_table and not reviewed_table.current(work.desktop):
+            if (
+                (
+                    isinstance(action, SelectText)
+                    or (isinstance(action, (Fill, Insert)) and not plan.more)
+                )
+                and not step
+                and not reinspected
+                and not plan.say
+                and not plan._approval
+                and plan._routine is action
+                and work.max_steps >= (3 if isinstance(action, SelectText) and action.then else 2)
+                and not frame.same_view(work.desktop.frame)
+            ):
+                # A caret repaint during the first review must never carry
+                # forward that vote. Review the same literal and operation
+                # again only if the original editor can still be identified.
+                refreshed_table = await reviewed_table.for_review(work.desktop)
+                work.ui.check_current()
+                if refreshed_table:
+                    table = refreshed_table
+                    initial = Plan(alternatives=[action])
+                    reinspected = True
+                    continue
+            if not (
+                isinstance(action, SelectText)
+                and reinspected
+                and plan._routine is action
+                and not plan._approval
+                and not plan.say
+                and await wait_for_reviewed_range(work, state, frame, action)
+                and reviewed_table.current(work.desktop)
+            ):
+                work.desktop.metric("table_stale", 1)
+                raise MissingTarget("The workspace changed during review.")
+        if preflight:
+            original, gesture = preflight
+            if (
+                not original.same_surface(work.desktop.frame)
+                or time.monotonic() - original.received >= 12
+            ):
+                raise MissingTarget("Text target verification expired.")
+            if action.op not in {"ask", "fail"} and not (
+                isinstance(gesture, Click)
+                and isinstance(action, Click)
+                and action.button == gesture.button
+                or isinstance(gesture, Key)
+                and action == gesture
+            ):
+                raise MissingTarget("The requested gesture could not be verified.")
+        recovery.check()
         verify(action, allowed, work, frame)
         if frame and not frame.foreground and isinstance(action, Press) and plan._routine is not action:
             raise MissingTarget("This control requires a foreground window.")
@@ -780,9 +1302,21 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                 if guide:
                     return
             case Wait():
+                if goal.surface:
+                    work.desktop.metric("goal_wait", 1)
                 if stage in {"opened_result", "activated_button"}:
                     navigation_progress = stage
-                await asyncio.sleep(action.ms / 1000)
+                if action.until is None:
+                    await asyncio.sleep(action.ms / 1000)
+                elif not frame or not frame.foreground or guide or proactive:
+                    raise Rejected("A conditional wait needs a shared foreground window.")
+                else:
+                    started = time.monotonic()
+                    ready = await work.desktop.wait_until(frame, action.until, action.ms)
+                    work.ui.check_current()
+                    wait_result = "observed" if ready else "timeout"
+                    work.desktop.metric("condition_" + wait_result, 1)
+                    work.desktop.metric("condition_wait_ms", (time.monotonic() - started) * 1000)
             case Play() | Track():
                 if (
                     isinstance(action, Play)
@@ -804,7 +1338,11 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                 await score_round(work, action, frame)
                 return
             case _:
-                routine = work.settings.continuous and plan._routine is action
+                goal.restrict(plan._approval)
+                approval = goal.approval
+                routine = work.settings.continuous and plan._routine is action and not approval
+                if goal.scope == "outcome" and not routine:
+                    work.desktop.metric("goal_review", 1)
                 if isinstance(action, CanvasText):
                     if not routine or label_posted:
                         raise Rejected("Unverified drawing label.")
@@ -830,17 +1368,88 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                         continue
                     return
                 data = action.model_dump()
-                progress.check(frame.image if frame else "", data)
+                if edit_binding and not (
+                    routine and action is proposed and edit_binding.current(work.desktop)
+                ):
+                    edit_binding = None
+                if button_binding and not (
+                    routine
+                    and action is proposed
+                    and goal.scope == "outcome"
+                    and not goal.attempted
+                    and button_binding.current(work.desktop)
+                ):
+                    button_binding = None
+                next_progress = replace(progress)
+                next_progress.check(frame.image if frame else "", data)
                 work.state.insertion = None
                 try:
                     try:
-                        if routine:
+                        if approval:
+                            info = await work.desktop.dispatch(data, frame, approval=approval)
+                        elif routine:
                             info = await work.desktop.dispatch(data, frame, routine=True)
                         else:
                             info = await work.desktop.dispatch(data, frame)
                     except ViewNotPosted as refused:
                         work.ui.check_current()
                         if (
+                            button_binding
+                            and isinstance(action, Press)
+                            and (
+                                isinstance(refused, ButtonNotPosted)
+                                or isinstance(refused, InputRefused)
+                                and refused.reason == "repaint"
+                            )
+                        ):
+                            try:
+                                frame = await recheck_button(work, button_binding, action, state)
+                            except TimeoutError:
+                                work.desktop.metric("button_rejected", 1)
+                                raise MissingTarget("The button review expired.") from None
+                            except Rejected:
+                                work.desktop.metric("button_rejected", 1)
+                                raise
+                            work.desktop.metric("button_rebound", 1)
+                            info = await work.desktop.dispatch(data, frame, routine=True)
+                        elif isinstance(refused, InputRefused):
+                            if (
+                                routine
+                                and not plan.say
+                                and not reinspected
+                                and step + 1 < work.max_steps
+                                and refused.reason
+                                in {"foreground", "background", "repaint", "held", "obscured"}
+                                and action.op
+                                in {"click", "press", "scroll", "drag", "key", "type", "fill", "insert"}
+                                and await recover(frame, refused.reason)
+                            ):
+                                navigation_progress = stage or ""
+                                continue
+                            raise
+                        elif (
+                            isinstance(action, Click)
+                            and action.button == "double"
+                            or (
+                                action.op == "key"
+                                and data.get("key") in {"b", "i", "u"}
+                                and data.get("modifiers") == ["cmd"]
+                            )
+                        ):
+                            if not frame or reinspected or plan.say or step + 1 >= work.max_steps:
+                                raise
+                            # Only an explicit native preflight refusal can enter here.
+                            if (
+                                not frame.same_surface(work.desktop.frame)
+                                or time.monotonic() - frame.received >= 12
+                            ):
+                                raise
+                            preflight = (frame, action)
+                            reinspected = True
+                            work.desktop.metric("evidence_refreshed", 1)
+                            await work.desktop.visible_controls(budget=0.35)
+                            continue
+                        elif (
                             not routine
                             or not frame
                             or plan.say
@@ -848,13 +1457,14 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                             or not isinstance(action, (Fill, Insert))
                         ):
                             raise
-                        if isinstance(refused, FieldNotPosted) and isinstance(action, Fill):
+                        elif isinstance(refused, FieldNotPosted) and isinstance(action, Fill):
                             if plan.more or step + 2 >= work.max_steps:
                                 raise
                             await focus_empty_field(work, state, action, frame)
                             return
-                        frame = await refresh_named_entry(work, state, action, frame, more=plan.more)
-                        info = await work.desktop.dispatch(data, frame, routine=True)
+                        else:
+                            frame = await refresh_named_entry(work, state, action, frame, more=plan.more)
+                            info = await work.desktop.dispatch(data, frame, routine=True)
                 except UnconfirmedInsertion as pending:
                     # The writer has already posted all input. This branch is
                     # terminal, even if the proposed plan had additional steps.
@@ -871,6 +1481,24 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                         return
                     work.desktop.metric("field_unconfirmed", 1)
                     raise UnverifiedReaction(str(pending)) from None
+                except Rejected:
+                    if isinstance(action, StyleText):
+                        # The preceding selection receipt is not a style receipt.
+                        # Preserve the uncertainty without replaying either step.
+                        work.state.history.append(
+                            {
+                                "action": data,
+                                "receipt": "Style not verified.",
+                                "unconfirmed_operation": True,
+                            }
+                        )
+                        work.desktop.metric("style_incomplete", 1)
+                    raise
+                progress = next_progress
+                if recovery.deadline is not None:
+                    work.desktop.metric("recovery_dispatched", 1)
+                    recovery = InputRecovery()
+                preflight = None
                 remember_insertion(work, frame, action, info)
                 record = {"action": data, "receipt": info or "dispatched, verify on screen"}
                 was_result = isinstance(action, Press) and any(
@@ -880,8 +1508,38 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                 if was_result or (stage == "searched" and isinstance(action, (Click, Press))):
                     record["stage"] = "opening a search result"
                 work.state.history.append(record)
+                work.state.viewport = None
+                if not isinstance(action, SelectText):
+                    work.state.screen_answer = None
+                if isinstance(action, SelectText):
+                    if info != "Exact selection verified.":
+                        raise UnverifiedReaction("Could not verify the exact selection.")
+                    # Only the selection landed. Never show the next planner
+                    # a nested effect as part of the completed operation.
+                    record["action"] = data | {"then": None}
+                    if not action.then:
+                        work.desktop.metric("goal_native_readback", 1)
+                        return
+                    selected = action.model_copy(deep=True)
+                    after = await work.desktop.settle(frame, require_change=False)
+                    work.ui.check_current()
+                    if not frame.same_surface(after):
+                        raise MissingTarget("The editor changed.")
+                    selected_view = SelectionView(
+                        after, range_editor(state.get("controls", ())), edit_binding
+                    )
+                    continue
+                if isinstance(action, StyleText):
+                    if info not in {"Style verified.", "Style already set."}:
+                        raise UnverifiedReaction("Check the formatting before continuing.")
+                    work.desktop.metric("goal_native_readback", 1)
+                    work.desktop.metric("goal_done", 1)
+                    return
                 if action.op in {"send", "send_visible"}:
                     return
+                wait_result = None
+                last_input = getattr(work.desktop, "dispatch_timing", None)
+                goal.issued(action, work.desktop, state.get("controls", []))
                 if isinstance(action, (Open, Search)):
                     work.state.destination = ""
                     if check_remaining:
@@ -902,7 +1560,7 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                     current = await result_page(
                         work, landed, origin=state.get("controls", []), request=text
                     )
-                    work.state.task_window = current.target
+                    work.state.remember_window(current, work.desktop.windows)
                     navigation_progress = "opened_result"
                 elif plan.more:
                     if action.op in {"compose", "clock", "video", "fill", "insert", "canvas_text"}:
@@ -911,13 +1569,25 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                         await asyncio.sleep(work.settings.pace)
                         await work.desktop.next_frame(after.seq, frame.window)
                         continue
-                    current = await work.desktop.settle(frame, pace=work.settings.pace)
+                    current = await work.desktop.settle(
+                        frame,
+                        pace=work.settings.pace,
+                        quiet=0.12 if goal.scope == "outcome" else 0,
+                        watch_dialog=goal.scope == "outcome" and isinstance(action, (Press, Click)),
+                    )
+                    work.ui.check_current()
+                    goal.observed(frame, current, work.desktop)
+                    if goal.surface and isinstance(action, Click) and not state.get("background"):
+                        activated_labels.clear()
+                        navigation_progress = "activated_button"
                     if (
-                        routine
+                        goal.surface
+                        and goal.presses
                         and isinstance(action, Press)
-                        and frame.app == "com.google.Chrome"
                         and not state.get("background")
                     ):
+                        navigation_progress = "activated_button"
+                    elif routine and isinstance(action, Press) and not state.get("background"):
                         for c in state.get("controls", ()):
                             if c["id"] == action.id and c["role"] == "AXButton":
                                 if stage != "activated_button":
@@ -948,6 +1618,24 @@ async def plan_steps(work: Work, text: str, source: str, guide: bool, *, intent=
                 ):
                     # A visible reaction is useful even on a final click. It cannot prove delivery.
                     await work.desktop.settle(frame)
+                if (
+                    frame
+                    and frame.foreground
+                    and frame.same_surface(work.desktop.frame)
+                    and not frame.same_view(work.desktop.frame)
+                    and (
+                        isinstance(action, Scroll)
+                        and 0 < abs(action.lines) <= 12
+                        or isinstance(action, Key)
+                        and action.key in {"pageup", "pagedown"}
+                    )
+                ):
+                    work.state.viewport = ViewportMove(
+                        frame.scope(),
+                        action.lines if isinstance(action, Scroll) else 0,
+                        action.key if isinstance(action, Key) else "",
+                        time.monotonic() + 60,
+                    )
         if not plan.more:
             return
     if not proactive:

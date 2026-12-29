@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 
 from PIL import Image, ImageChops, ImageDraw
 
+from ..domain.actions import RegionCondition
+
 
 @dataclass(frozen=True, slots=True)
 class LinkPanel:
@@ -144,6 +146,140 @@ def editor_comparison(before: str, after: str) -> str | None:
     buf = io.BytesIO()
     sheet.save(buf, "JPEG", quality=91)
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _outcome_image(encoded: str) -> Image.Image | None:
+    if not encoded or len(encoded) > 3_000_000:
+        return None
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as source:
+            if source.format in ("JPEG", "PNG") and max(source.size) <= 2048:
+                return source.convert("RGB")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        pass
+    return None
+
+
+def region_sample(image: str, region: RegionCondition) -> tuple[tuple[int, int], bytes] | None:
+    """Bound decoding as for outcome checks. Never return a crop to the model."""
+    view = _outcome_image(image)
+    if not view:
+        return None
+    left, top = round(region.x * view.width), round(region.y * view.height)
+    right = round((region.x + region.width) * view.width)
+    bottom = round((region.y + region.height) * view.height)
+    if left >= right or top >= bottom:
+        return None
+    crop = view.crop((left, top, right, bottom))
+    return view.size, crop.convert("L").resize((64, 36), Image.Resampling.BOX).tobytes()
+
+
+def _mask_blink(
+    origin: Image.Image,
+    current: Image.Image,
+    previous: Image.Image,
+    target: tuple[float, float] | None = None,
+) -> bool:
+    """Exclude a small alternating region only outside the observed edit.
+
+    The two candidate frames must be byte-identical outside the mask. One
+    variant must match the original throughout the region and its margin.
+    No similarity threshold is used for pixels supporting the result.
+    """
+    if previous.size != current.size:
+        return False
+    box = ImageChops.difference(previous, current).getbbox()
+    if not box:
+        return False
+    x, y, right, bottom = box
+    w, h = current.size
+    if target:
+        # Never mask a change around the last pointer target. This veto
+        # supplements the global comparison and supplies no authority.
+        px, py = target[0] * (w - 1), target[1] * (h - 1)
+        radius = max(24, round(min(w, h) * 0.05))
+        if x - radius <= px <= right + radius and y - radius <= py <= bottom + radius:
+            return False
+    if right - x > w / 8 or bottom - y > h / 8 or (right - x) * (bottom - y) > w * h / 200:
+        return False
+    margin = (max(0, x - 16), max(0, y - 16), min(w, right + 16), min(h, bottom + 16))
+    original = origin.crop(margin)
+    if all(ImageChops.difference(original, view.crop(margin)).getbbox() for view in (previous, current)):
+        return False
+    # The same mask appears on BOTH sides. Removing the only difference
+    # must not manufacture evidence where there was no other change.
+    for view in (origin, current):
+        view.paste((96, 96, 96), box)
+    return True
+
+
+def outcome_evidence(
+    before: str, after: str, previous: str = "", target: tuple[float, float] | None = None
+) -> tuple[str | None, bool]:
+    """Build a comparison and say whether it covers both observed variants."""
+    pair, masked, _ = outcome_panel(before, after, previous, target)
+    return pair, masked
+
+
+def _detail_region(delta: Image.Image) -> tuple[int, int, int, int] | None:
+    """Choose a localized detail for inspection, never an input point or verdict."""
+    w, h = delta.size
+    if w < 880 or h < 480:
+        return None
+    # Ignore compression noise only for choosing the detail. Keep both full
+    # views and sample exactly the same unmodified area in each.
+    box = delta.convert("L").point(lambda v: 255 if v >= 40 else 0).getbbox()
+    if not box:
+        return None
+    left, top, right, bottom = box
+    if right - left > 160 or bottom - top > 196:
+        return None
+    x = min(max((left + right) // 2 - 112, 0), w - 224)
+    y = min(max((top + bottom) // 2 - 128, 0), h - 256)
+    return x, y, x + 224, y + 256
+
+
+def outcome_panel(
+    before: str,
+    after: str,
+    previous: str = "",
+    target: tuple[float, float] | None = None,
+    *,
+    detail: bool = False,
+) -> tuple[str | None, bool, bool]:
+    """Build a read-only pair, optionally showing a small change at higher resolution."""
+    origin, current = _outcome_image(before), _outcome_image(after)
+    if origin is None or current is None or origin.size != current.size:
+        return None, False, False
+    prior = _outcome_image(previous) if previous else None
+    masked = prior is not None and _mask_blink(origin, current, prior, target)
+    region = _detail_region(ImageChops.difference(origin, current)) if detail and not masked else None
+    crops = [v.crop(region) for v in (origin, current)] if region else []
+    for view in (origin, current):
+        view.thumbnail((1140 if region else 1568, 776), Image.Resampling.LANCZOS)
+    if not ImageChops.difference(origin, current).getbbox():
+        return None, False, False
+    width, height = origin.size
+    zoom = min(416 / 224, height / 256)
+    extra = round(224 * zoom) + 12 if crops and zoom > 1 else 0
+    pair = Image.new("RGB", (max(width + extra, 280), max(height * 2 + 12, 280)), "#424242")
+    for index, view in enumerate((origin, current)):
+        y = index * (height + 12)
+        pair.paste(view, (0, y))
+        if extra:
+            size = (extra - 12, round(256 * zoom))
+            pair.paste(
+                crops[index].resize(size, Image.Resampling.NEAREST),
+                (width + 12, y + (height - size[1]) // 2),
+            )
+    data = io.BytesIO()
+    pair.save(data, "JPEG", quality=91)
+    return base64.b64encode(data.getvalue()).decode("ascii"), masked, bool(extra)
+
+
+def outcome_comparison(before: str, after: str) -> str | None:
+    """Two bounded, full views of one surface. Never map input coordinates from this image."""
+    return outcome_evidence(before, after)[0]
 
 
 def edit_comparison(before: str, after: str) -> str | None:

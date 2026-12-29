@@ -80,6 +80,21 @@ class ProtocolContract(unittest.TestCase):
         self.assertEqual(SPEC.read_text(encoding="utf-8"), render(), "Run make protocol-schema")
         Draft202012Validator.check_schema(DOC)
 
+    def test_v3_keeps_page_keys_and_new_timing_names_out_of_v2(self):
+        v2 = json.loads((ROOT / "doppio-protocol.v2.json").read_text(encoding="utf-8"))
+        v3 = json.loads((ROOT / "doppio-protocol.v3.json").read_text(encoding="utf-8"))
+        self.assertCountEqual(incompatible(v2, v3), ["Key.key", "Timing.name"])
+        for model, field, additions in (
+            ("Key", "key", ("pageup", "pagedown")),
+            ("Timing", "name", ("first_audible_ms", "first_applied_ms", "link_arrived_ms")),
+        ):
+            old = Draft202012Validator(v2["$defs"][model]["properties"][field])
+            current = Draft202012Validator(v3["$defs"][model]["properties"][field])
+            for value in additions:
+                with self.subTest(value=value):
+                    self.assertFalse(old.is_valid(value))
+                    current.validate(value)
+
     def test_version_guard_distinguishes_optional_additions_from_breaking_edits(self):
         revised = deepcopy(DOC)
         fields = revised["$defs"]["Observation"]["properties"]
@@ -123,6 +138,16 @@ class ProtocolContract(unittest.TestCase):
                     with self.assertRaises(ValidationError):
                         adapter.validate_json(json.dumps(message))
 
+    def test_listing_hint_requires_document_bound_link(self):
+        controls = next(m for m in EXAMPLES["client"] if m["event"] == "controls" and m["seq"] == 2)
+        for invalid in (
+            dict(controls, seq=None),
+            dict(controls, service=None),
+            dict(controls, items=[dict(controls["items"][0], role="AXButton")]),
+        ):
+            with self.assertRaises(ValidationError):
+                ADAPTERS["client"].validate_python(invalid)
+
     def test_dispatch_operations_cover_the_gate(self):
         verbs = set(DEFS["Proposal"]["properties"]["action"]["discriminator"]["mapping"])
         self.assertEqual(
@@ -162,6 +187,18 @@ class ProtocolContract(unittest.TestCase):
 
 
 class ProtocolScenarios(unittest.IsolatedAsyncioTestCase):
+    async def test_incomplete_scan_is_not_an_empty_scan(self):
+        await self.start()
+        full, incomplete, heartbeat, empty = CASES["coverage"]
+        self.session.accept(full)
+        self.assertEqual(self.session.desktop.controls, full["items"])
+        for record in [incomplete, heartbeat, full]:
+            self.session.accept(record)
+            self.assertFalse(self.session.desktop.controls)
+            self.assertTrue(self.session.desktop.frame.controls_incomplete)
+        self.session.accept(empty)
+        self.assertFalse(self.session.desktop.frame.controls_incomplete)
+
     async def test_native_desktop_builds_the_documented_requests(self):
         records = [record async for record in service_records(EXAMPLES)]
         self.assertEqual(records, EXAMPLES["service"])

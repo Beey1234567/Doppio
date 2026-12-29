@@ -2,12 +2,14 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, model_serializer, model_validator
 
 from .schema import Strict
 
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 Direction = Literal["left", "right", "up", "down"]
+Approval = Literal["purchase", "admin"]
+APPROVAL_OPS = frozenset({"press", "click", "key", "drag", "type", "fill", "insert"})
 MarkColor = (
     Literal[
         "cream",
@@ -174,9 +176,48 @@ class Scroll(Point):
 class Key(Strict):
     op: Literal["key"]
     key: str = Field(
-        pattern=r"^([a-z0-9]|left|right|up|down|tab|enter|escape|space|backspace|delete|home|end|minus|plus|comma|period|slash|backslash)$"
+        pattern=r"^([a-z0-9]|left|right|up|down|tab|enter|escape|space|backspace|delete|home|end|pageup|pagedown|minus|plus|comma|period|slash|backslash)$"
     )
     modifiers: list[Literal["cmd", "ctrl", "alt", "shift"]] = Field(default_factory=list, max_length=4)
+
+    origin: str | None = Field(default=None, pattern="^[0-9a-f]{16}$")
+
+    @model_validator(mode="after")
+    def check_origin(self):
+        if self.key in {"pageup", "pagedown"} and self.modifiers:
+            raise ValueError("Page navigation cannot carry modifiers")
+        if self.origin is not None and (self.key != "tab" or self.modifiers not in ([], ["shift"])):
+            raise ValueError("Only field traversal can carry a focus binding")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        data = handler(self)
+        if self.origin is None:
+            data.pop("origin", None)
+        return data
+
+
+class StyleText(Strict):
+    """Set a style on a previously verified exact selection once."""
+
+    op: Literal["style_text"]
+    style: Literal["bold", "italic", "underline"]
+    enabled: bool
+
+
+class SelectText(Strict):
+    """Select one visible, verbatim span in the focused editor."""
+
+    op: Literal["select_text"]
+    text: str = Field(min_length=1, max_length=120, pattern=r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]+$")
+    then: StyleText | None = None
+
+    @model_validator(mode="after")
+    def visible(self):
+        if not self.text.strip() or self.text != self.text.strip():
+            raise ValueError("Select visible text without surrounding whitespace")
+        return self
 
 
 class TypeText(Strict):
@@ -221,9 +262,39 @@ class Fill(Strict):
         return self
 
 
+class ControlCondition(Strict):
+    kind: Literal["control_available", "control_gone"]
+    role: str = Field(min_length=1, max_length=128)
+    label: str = Field(min_length=1, max_length=512)
+
+
+class TransitionCondition(Strict):
+    kind: Literal["focus_changed", "modal_changed"]
+
+
+class RegionCondition(Strict):
+    kind: Literal["region_changed", "region_stable"]
+    x: Unit
+    y: Unit
+    width: Unit
+    height: Unit
+
+    @model_validator(mode="after")
+    def check_bounds(self):
+        if not self.width or not self.height or self.x + self.width > 1 or self.y + self.height > 1:
+            raise ValueError("Wait region must fit inside the shared window")
+        return self
+
+
+WaitCondition = Annotated[
+    ControlCondition | TransitionCondition | RegionCondition, Field(discriminator="kind")
+]
+
+
 class Wait(Strict):
     op: Literal["wait"]
     ms: int = Field(ge=40, le=5000, default=300)
+    until: WaitCondition | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Finish(Strict):
@@ -340,6 +411,8 @@ Action = Annotated[
     | CanvasText
     | Scroll
     | Key
+    | SelectText
+    | StyleText
     | TypeText
     | Fill
     | Insert
@@ -362,10 +435,38 @@ Action = Annotated[
 ]
 
 
+class ActionSequence(Strict):
+    """Ordered operations, never alternatives. A navigation ends this observation's scope."""
+
+    actions: list[Action] = Field(min_length=1, max_length=6)
+    say: str = Field(default="", max_length=500)
+    memory: str = Field(default="", max_length=1100)
+
+    @model_validator(mode="after")
+    def structure(self):
+        for index, action in enumerate(self.actions):
+            if isinstance(action, (Finish, Captions, Overlay)) and len(self.actions) != 1:
+                raise ValueError("A terminal response cannot accompany input")
+            if isinstance(action, Key) and action.origin:
+                raise ValueError("Only the host can bind keyboard focus")
+            if (
+                isinstance(action, (Open, Search, Revise, Captions, Overlay))
+                and index != len(self.actions) - 1
+            ):
+                raise ValueError("Obtain a new observation before continuing")
+            if action.op == "ask" and not self.say.strip():
+                raise ValueError("Missing question")
+            if isinstance(action, SelectText) and action.then:
+                raise ValueError("List selection and formatting as separate steps")
+        return self
+
+
 class Plan(Strict):
     # Origin and authority are separate. Neither is accepted in model JSON.
     _reasoned: bool = PrivateAttr(default=False)
     _routine: Action | None = PrivateAttr(default=None)
+    _approval: Approval | None = PrivateAttr(default=None)
+    _goal: Literal["gesture", "outcome", "sequence"] | None = PrivateAttr(default=None)
     alternatives: list[Action] = Field(min_length=1, max_length=4)
     say: str = Field(default="", max_length=500)
     memory: str = Field(default="", max_length=1100)
@@ -374,6 +475,10 @@ class Plan(Strict):
     @model_validator(mode="after")
     def check_captions(self):
         for item in self.alternatives:
+            if isinstance(item, (SelectText, StyleText)) and (
+                len(self.alternatives) != 1 or self.say or (self.more and isinstance(item, StyleText))
+            ):
+                raise ValueError("Exact text needs one silent proposal")
             if isinstance(item, Revise) and self.more:
                 raise ValueError("A revision is terminal")
             if isinstance(item, (Fill, Insert, Revise)) and len(self.alternatives) != 1:

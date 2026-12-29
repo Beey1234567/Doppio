@@ -49,7 +49,16 @@ enum ServiceEvent: String, CaseIterable {
         guard let text = record["text"] as? String, (1...5000).contains(text.unicodeScalars.count)
         else { return nil }
       }
+    case .status:
+      if let elapsed = record["voice_elapsed_ms"], !Self.counter(elapsed) { return nil }
+      if let action = record["playback"],
+        !["hold", "resume", "discard"].contains(action as? String ?? "")
+      {
+        return nil
+      }
+      if let spoken = record["progress_voice"], !Self.flag(spoken) { return nil }
     case .invalidate:
+      if let flag = record["voice_commit"], !Self.flag(flag) { return nil }
       if let serial = record["takeover"], !(serial is NSNull) {
         guard Self.counter(serial), (serial as? Int) != 0 else { return nil }
       }
@@ -62,6 +71,22 @@ enum ServiceEvent: String, CaseIterable {
         guard Self.flag(record["present"]) else { return nil }
       } else if let routine = record["routine"], !Self.flag(routine) {
         return nil
+      }
+      if let raw = record["document_focus"], !(raw is NSNull) {
+        guard self == .action, let id = raw as? String, id.utf8.count == 16,
+          id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+          record["routine"] as? Bool == true, let action = record["action"] as? Message,
+          let op = action["op"] as? String,
+          ["scroll", "type", "select_text", "style_text"].contains(op)
+            || (op == "key" && ["pageup", "pagedown"].contains(action["key"] as? String ?? ""))
+        else { return nil }
+      }
+      if let raw = record["approval"], !(raw is NSNull) {
+        guard self == .action, let value = raw as? String, ActionApproval(rawValue: value) != nil,
+          record["routine"] as? Bool != true,
+          let action = record["action"] as? Message, let op = action["op"] as? String,
+          ActionApproval.operations.contains(op)
+        else { return nil }
       }
     default: break
     }
@@ -90,12 +115,22 @@ enum ClientMessage {
     ["event": "control", "epoch": epoch, "mode": stop ? "stop" : "pause"]
   }
 
-  static func controls(epoch: Int, window: String, seq: Int, items: [Message], page: URL? = nil)
+  static func controls(
+    epoch: Int, window: String, seq: Int, items: [Message], page: URL? = nil,
+    incomplete: Bool = false, documentFocus: String? = nil, shortcutScope: String? = nil
+  )
     -> Message
   {
     var data: Message = [
       "event": "controls", "epoch": epoch, "window": window, "seq": seq, "items": items,
     ]
+    if let documentFocus { data["document_focus"] = documentFocus }
+    if incomplete {
+      data["items"] = [Message]()
+      data["incomplete"] = true
+      return data
+    }
+    if let shortcutScope { data["shortcut_scope"] = shortcutScope }
     guard let page else { return data }
     if let service = Chrome.service(page) {
       data["service"] = service

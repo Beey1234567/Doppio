@@ -26,7 +26,7 @@ struct Surface: Equatable {
       "com.apple.securityagent", "com.apple.authorizationhost", "com.apple.coreauthui",
       "com.apple.loginwindow", "com.apple.passwords", "com.apple.systempreferences",
       "com.apple.keychainaccess", "com.apple.terminal", "com.googlecode.iterm2",
-      "dev.doppio.companion",
+      "dev.doppio.companion", SystemAlert.bundleID,
     ].contains(name)
   }
 
@@ -169,6 +169,9 @@ struct Snapshot {
   var foreground = true
   var windows: [WindowCandidate] = []
   var desktopUnavailable = false
+  var transition: (previous: String, turn: Int)?
+  var caret: FieldWriter.Caret?
+  var fieldPoints: [String: CGPoint] = [:]
 
   var badge: String {
     if surface.isDesktop { return desktopUnavailable ? "Desktop · No image" : "Desktop" }
@@ -199,7 +202,14 @@ struct Snapshot {
       }
     } else {
       value["target"] = WindowDirectory.key(surface)
-      value["windows"] = windows.map(\.message)
+      value["windows"] = windows.prefix(16).map(\.message)
+      if windows.count > 16 {
+        value["additional_windows"] = windows.dropFirst(16).map(\.message)
+      }
+      if let transition, !image.isEmpty {
+        value["rebound_from"] = transition.previous
+        value["binding_turn"] = transition.turn
+      }
     }
     // Empty bytes reference the previously published image and its original display time.
     if !image.isEmpty, let capturedAtNS { value["captured_at_ns"] = capturedAtNS }
@@ -220,6 +230,8 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   private var lastPublish = 0.0
   private var publishedDigest: Data?
   private var desktopCapture: (display: CGDirectDisplayID, deadline: TimeInterval)?
+  private var firstWindowFrameDeadline: TimeInterval?
+  private(set) var initialCapture: InitialCapture?
   private var desktopUnavailable = false
   private var scope = ""
   private var deadline = 0.0
@@ -246,9 +258,20 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   // current can already include an image waiting for the previous pipe ACK.
   // A control sample must only refer to a sequence the service has received.
   var published: Snapshot? { snapshots[seq] }
+
+  func recordCaret(
+    _ caret: FieldWriter.Caret?, points: [String: CGPoint] = [:], for snapshot: Snapshot
+  ) {
+    guard published?.seq == snapshot.seq, snapshot.foreground else { return }
+    snapshots[snapshot.seq]?.caret = caret
+    snapshots[snapshot.seq]?.fieldPoints = points
+  }
   var publish: (Snapshot, Data) -> Void = { _, _ in }
   var lost: (String) -> Void = { _ in }
   var willChange: (Surface) -> Void = { _ in }
+  var preserveTask: (Snapshot) -> Int? = { _ in nil }
+  private var transition: (previous: String, turn: Int)?
+  var taskSurface: Surface? { current?.surface ?? (transition == nil ? nil : surface) }
 
   func initialSurface() -> Surface? {
     guard !IsSecureEventInputEnabled(), DesktopAccess.current().complete else { return nil }
@@ -316,7 +339,7 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
       self?.check()
     }
-    follow(approved)
+    follow(approved, initial: true)
   }
 
   func expect(_ app: String, page: URL? = nil) throws {
@@ -342,7 +365,19 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
       !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() || IsSecureEventInputEnabled()
     if selection != nil && !protected { return }
     let front = protected ? nil : Surface.front(allowDesktop: !background)
+    guard checkStartup(front: front, alert: SystemAlert.frontmost, protected: protected, now: now)
+    else { return }
     if let front, !front.isDesktop { refreshDirectory(front, now: now) }
+    if !switching, let front, let published, let surface,
+      let task = WindowFollow.taskWindow(
+        current: surface, front: front, directory: directory, background: background),
+      let turn = preserveTask(published)
+    {
+      scope = task.app
+      follow(task, background: task != front)
+      transition = (WindowDirectory.key(surface), turn)
+      return
+    }
     switch WindowFollow.route(
       current: surface, front: front, protected: protected,
       expected: switching ? scope : nil, waiting: now < deadline,
@@ -393,7 +428,55 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
 
-  private func follow(_ target: Surface, background: Bool = false) {
+  func checkStartup(
+    front: Surface?, alert: @autoclosure () -> Bool, protected: Bool, now: TimeInterval
+  ) -> Bool {
+    guard
+      let route = initialCapture?.route(
+        front: front, alert: !protected && alert(), protected: protected, now: now)
+    else { return true }
+    switch route {
+    case .normal: return true
+    case .wait:
+      samples.reset()
+      return false
+    case .pause:
+      detach()
+      lost("Screen unavailable or protected input")
+      return false
+    case .resume:
+      // Keep the original filtered stream. Discard samples received during the
+      // alert and give the exact returning window its usual first-frame budget.
+      initialCapture = nil
+      if let desktopCapture {
+        self.desktopCapture = (desktopCapture.display, now + 3)
+      } else {
+        armFirstFrameTimeout(now: now)
+      }
+      return true
+    }
+  }
+
+  // ScreenCaptureKit can start a stream without ever delivering a usable buffer.
+  // Bound the wait for publication, including content discovery and encoding.
+  func armFirstFrameTimeout(
+    initial: Surface? = nil, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+  ) {
+    if let initial { initialCapture = InitialCapture(target: initial) }
+    firstWindowFrameDeadline = now + 4
+  }
+
+  func expireWindowIfNeeded(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+    guard initialCapture?.waiting != true, let deadline = firstWindowFrameDeadline, now >= deadline
+    else { return false }
+    // Invalidate the binding before notifying the session. A late stream or
+    // encode callback must never release input queued against this window.
+    detach()
+    lost("Window capture timed out. Check screen sharing and submit again.")
+    return true
+  }
+
+  private func follow(_ target: Surface, background: Bool = false, initial: Bool = false) {
     detach()
     surface = target
     self.background = background
@@ -408,6 +491,9 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         return
       }
       desktopCapture = (displayID, ProcessInfo.processInfo.systemUptime + 3)
+      if initial { initialCapture = InitialCapture(target: target) }
+    } else {
+      armFirstFrameTimeout(initial: initial ? target : nil)
     }
     let ticket = serial
     Task { @MainActor in
@@ -518,6 +604,11 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   /// surface and only while the same sharing session still owns this stream.
   private func ended(_ target: Surface, message: String) {
     guard surface == target else { return }
+    if initialCapture?.waiting == true {
+      detach()
+      lost(message)
+      return
+    }
     if target.isDesktop, current == nil, initialSurface() == target {
       withoutDesktopImage(target)
       return
@@ -569,7 +660,7 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     else { return }
     let digest = Data(SHA256.hash(data: data))
     DispatchQueue.main.async { [weak self] in
-      guard let self, self.stream === stream else { return }
+      guard let self, self.stream === stream, self.initialCapture?.waiting != true else { return }
       self.samples.receive(data, digest: digest, ticks: displayTicks)
       self.push()
     }
@@ -584,7 +675,10 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 
   private func push() {
-    guard selection == nil, let surface else { return }
+    guard selection == nil, initialCapture?.waiting != true, let surface else { return }
+    // Both the periodic check and sample delivery pass through here. Even a
+    // first sample arriving after a delayed timer must respect the deadline.
+    guard !expireWindowIfNeeded() else { return }
     if surface.isDesktop {
       guard !background, !switching, initialSurface() == surface else { return }
       if desktopUnavailable {
@@ -612,7 +706,7 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
       surface: surface, digest: latest.digest, time: ProcessInfo.processInfo.systemUptime,
       seq: seq + 1,
       capturedAtNS: HostClock.captureNS(latest.displayTicks, now: now),
-      foreground: !background, windows: advertised)
+      foreground: !background, windows: advertised, transition: transition)
     let ticket = serial
     if samples.deferIfEarly(
       now: now,
@@ -629,13 +723,21 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     emit(snap, image: latest.image)
   }
 
-  private func emit(_ snap: Snapshot, image: Data) {
+  func emit(_ snap: Snapshot, image: Data) {
+    initialCapture = nil
+    firstWindowFrameDeadline = nil
     current = snap
     guard pending == nil else { return }
+    let prior =
+      publishedDigest == snap.digest && published?.surface == snap.surface
+        && published?.foreground == snap.foreground ? published : nil
     seq += 1
     pending = seq
     lastPublish = snap.time
     snapshots[seq] = snap
+    snapshots[seq]?.caret = prior?.caret
+    snapshots[seq]?.fieldPoints = prior?.fieldPoints ?? [:]
+    transition = nil
     snapshots.removeValue(forKey: seq - 300)
     let payload = publishedDigest == snap.digest ? Data() : image
     publishedDigest = snap.digest
@@ -649,7 +751,10 @@ class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 
   private func detach() {
+    transition = nil
     serial += 1
+    initialCapture = nil
+    firstWindowFrameDeadline = nil
     desktopCapture = nil
     desktopUnavailable = false
     background = false

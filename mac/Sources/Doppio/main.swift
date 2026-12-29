@@ -4,6 +4,14 @@ import SwiftUI
 final class SessionPanel: NSPanel {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
+
+  func releaseCommandFocus() -> Bool {
+    guard (firstResponder as? NSTextView)?.hasMarkedText() != true,
+      makeFirstResponder(nil)
+    else { return false }
+    if isKeyWindow { resignKey() }
+    return !isKeyWindow
+  }
 }
 
 @MainActor final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -84,6 +92,18 @@ final class SessionPanel: NSPanel {
         avoiding: self.panel.isVisible ? occupied : nil)
     }
     model.toggle = { [weak self] in self?.toggle() }
+    model.releaseCommandFocus = { [weak self] in self?.panel.releaseCommandFocus() == true }
+    model.uncover = { [weak self] points in
+      guard let self, self.panel.isVisible, !self.draggingBar, !self.panel.isKeyWindow,
+        let screen = self.panel.screen?.visibleFrame, let top = NSScreen.screens.first?.frame.maxY
+      else { return }
+      let local = points.map { CGPoint(x: $0.x, y: top - $0.y) }
+      let frame = self.panel.frame
+      guard let anchor = BarAnchor.avoiding(local, bar: frame, in: screen) else { return }
+      self.barAnchor = anchor
+      self.panel.setFrameOrigin(
+        CGPoint(x: anchor.left(in: screen, width: frame.width), y: frame.minY))
+    }
     model.openSettings = { [weak self] in self?.showDashboard($0) }
     model.closeSettings = { [weak self] in self?.dashboard?.close() }
     model.openPermissions = { [weak self] in self?.showPermissions() }
@@ -112,6 +132,7 @@ final class SessionPanel: NSPanel {
     accessMonitor = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
       Task { @MainActor in
         guard let self, self.model.checkDesktopAccess() else { return }
+        if self.permissions != nil { self.finishSetup() }
         if self.panel.isVisible { self.model.startIfReady() }
       }
     }
@@ -188,9 +209,7 @@ final class SessionPanel: NSPanel {
     guard permissions == nil else { return }
     dashboard?.close()
     panel.orderOut(nil)
-    let window = SettingsWindows.permissions(model: model) { [weak self] in
-      self?.finishSetup()
-    }
+    let window = SettingsWindows.permissions(model: model)
     window.delegate = self
     window.center()
     permissions = window

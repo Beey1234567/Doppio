@@ -45,6 +45,7 @@ class ContinuousPolicy(unittest.IsolatedAsyncioTestCase):
         ):
             for key, options, expected in (
                 ("routing", ["launch", "navigate", "general"], "general"),
+                ("routing", ["launch", "navigate", "general", "guide"], "general"),
                 ("scope_a0", ["routine", "confirm"], "confirm"),
                 ("inspect_results", ["inspect", "stop"], "stop"),
                 ("intent", ["command", "ignore"], None),
@@ -90,8 +91,9 @@ class ContinuousPolicy(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private", str(snapshot))
 
     async def test_scope_is_per_operation_and_never_supplied_by_planner(self):
-        with self.assertRaises(ValidationError):
-            Plan.model_validate({"alternatives": [{"op": "send"}], "_routine": True})
+        for private in ({"_routine": True}, {"approval": "admin"}, {"_approval": "purchase"}):
+            with self.assertRaises(ValidationError):
+                Plan.model_validate({"alternatives": [{"op": "send"}], **private})
         policy = AsyncMock()
         context = {"continuous": True, "source": "speech", "current_request": "navigate"}
         proposal = plan("click", x=0.3, y=0.7)
@@ -100,14 +102,21 @@ class ContinuousPolicy(unittest.IsolatedAsyncioTestCase):
         action = await select(policy, proposal, context)
         self.assertIs(proposal._routine, action)
         self.assertNotIn("_routine", proposal.model_dump())
-        review["scope_a0"] = "confirm"
-        await select(policy, proposal, context)
-        self.assertIsNone(proposal._routine)
+        for kind in ("purchase", "admin"):
+            review["scope_a0"] = kind
+            await select(policy, proposal, context)
+            self.assertIsNone(proposal._routine)
+            self.assertEqual(proposal._approval, kind)
+            self.assertNotIn("_approval", proposal.model_dump())
+        review["scope_a0"] = "unverified"
+        with self.assertRaises(MissingTarget):
+            await select(policy, proposal, context)
+        self.assertIsNone(proposal._approval)
         send = plan("send")
         policy.ask.return_value = {**review, "scope_a0": "routine", "release": "yes"}
         await select(policy, send, context)
         self.assertNotIn("scope_a0", policy.ask.await_args.args[1])
-        self.assertIsNone(send._routine)
+        self.assertIs(send._routine, send.alternatives[0])
 
     async def test_label_requires_a_reviewed_private_drawing_and_user_turn(self):
         state = {
@@ -142,7 +151,7 @@ class ContinuousPolicy(unittest.IsolatedAsyncioTestCase):
         action = await select(policy, proposal, state, "frame")
         self.assertIs(proposal._routine, action)
         self.assertIn("literal label", policy.ask.await_args.args[1]["scope_a0"]["instructions"])
-        policy.ask.return_value = {"check_a0": "allow", "scope_a0": "confirm"}
+        policy.ask.return_value = {"check_a0": "allow", "scope_a0": "unverified"}
         with self.assertRaises(MissingTarget):
             await select(policy, proposal, state, "frame")
         self.assertIsNone(proposal._routine)
@@ -177,8 +186,9 @@ class ContinuousPolicy(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(proposal._routine)
         await select(policy, proposal, state, "")
         self.assertIsNone(proposal._routine)
-        policy.ask.return_value["scope_a0"] = "confirm"
-        await select(policy, proposal, state, "frame")
+        policy.ask.return_value["scope_a0"] = "unverified"
+        with self.assertRaises(MissingTarget):
+            await select(policy, proposal, state, "frame")
         self.assertIsNone(proposal._routine)
         policy.ask.return_value.update(check_a0="deny", scope_a0="routine")
         with self.assertRaises(Rejected):
@@ -190,10 +200,20 @@ class ContinuousPolicy(unittest.IsolatedAsyncioTestCase):
         context = {"continuous": True, "source": "speech", "current_request": "open the site"}
         for vote, expected in (("inspect", True), ("stop", False)):
             proposal = plan("search", query="a public site")
-            policy.ask.return_value = {"matches": "yes", "safe": "allow", "inspect_results": vote}
+            policy.ask.return_value = {
+                "matches": "yes",
+                "safe": "allow",
+                "web_task": "yes",
+                "inspect_results": vote,
+            }
             await select(policy, proposal, context)
             self.assertEqual(proposal.more, expected)
-        policy.ask.return_value = {"matches": "yes", "safe": "deny", "inspect_results": "inspect"}
+        policy.ask.return_value = {
+            "matches": "yes",
+            "safe": "deny",
+            "web_task": "yes",
+            "inspect_results": "inspect",
+        }
         proposal = plan("search", query="another site")
         with self.assertRaises(Rejected):
             await select(policy, proposal, context)
@@ -314,8 +334,8 @@ class ContinuousSession(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.output("action"))
         self.assertFalse(self.session.pending)
 
-    async def unverified_click(self, followup):
-        self.models.reason.side_effect = [plan("click", x=0.1, y=0.2), followup]
+    async def test_missing_reaction_returns_status_without_question_or_replay(self):
+        self.models.reason.side_effect = [plan("click", x=0.1, y=0.2)]
         self.session.desktop.settle = AsyncMock(side_effect=UnverifiedReaction())
         self.send("say", text="Open a new document")
         await self.settle()
@@ -323,25 +343,12 @@ class ContinuousSession(unittest.IsolatedAsyncioTestCase):
         self.send("receipt", id=action["id"], result="ok", posted_at_ns=12)
         await self.settle()
         self.assertEqual(len(self.output("action")), 1)
-        state, pixels = self.models.reason.await_args.args
-        self.assertEqual(state["available_ops"], ["ask"])
-        self.assertEqual(state["verification"], "unconfirmed_input")
-        self.assertEqual(state["attempted_step"], "click")
-        self.assertFalse(pixels)
-        self.assertNotIn("controls", state)
+        self.assertEqual(self.models.reason.await_count, 1)
         self.assertTrue(self.session.state.spans[-1]["unconfirmed_operation"])
-
-    async def test_missing_reaction_asks_once_without_replaying(self):
-        question = Plan.model_validate({"alternatives": [{"op": "ask"}], "say": "Did the editor open?"})
-        await self.unverified_click(question)
-        self.assertEqual(len(self.output("question")), 1)
-        self.assertEqual(self.session.state.clarification["question"], question.say)
-        self.assertFalse(self.output("error"))
-
-    async def test_missing_reaction_cannot_grant_a_second_click(self):
-        await self.unverified_click(plan("click", x=0.1, y=0.2))
-        self.assertFalse(self.output("question"))
-        self.assertTrue(self.output("error"))
+        self.assertIsNone(self.session.state.clarification)
+        self.assertFalse(self.output("question") or self.output("error"))
+        (notice,) = self.output("reply")
+        self.assertIn("without repeating", notice["text"])
 
     async def test_type_does_not_resume_after_takeover_during_caret_wait(self):
         self.changing_editor()
@@ -365,7 +372,8 @@ class ContinuousSession(unittest.IsolatedAsyncioTestCase):
             self.changing_editor()
             await self.settle()
         self.assertFalse(self.output("action"))
-        self.assertIn("No text was dispatched", self.output("error")[-1]["message"])
+        self.assertTrue(self.output("reply"))
+        self.assertFalse(self.output("question") or self.output("error"))
 
     async def test_leaving_and_returning_before_the_typing_wait_resumes_revokes_the_edit(self):
         self.changing_editor()
@@ -377,18 +385,18 @@ class ContinuousSession(unittest.IsolatedAsyncioTestCase):
         self.assertIn("target changed", self.output("error")[-1]["message"])
 
     async def test_receipt_errors_are_specific_and_do_not_reflect_private_strings(self):
-        for result, detail in [
-            ("View changed before dispatch", "view changed"),
-            ("Typing interrupted", "partial text"),
-            ("private value", "Inspect before retrying"),
-        ]:
+        for result in ["View changed before dispatch", "Typing interrupted", "private value"]:
             self.send("say", text="Next field")
             await self.settle()
             self.send("receipt", id=self.output("action")[-1]["id"], result=result)
             await self.settle()
-            message = self.output("error")[-1]["message"]
-            self.assertIn(detail, message)
-            self.assertNotIn("private value", message)
+            if result == "private value":
+                message = self.output("error")[-1]["message"]
+                self.assertIn("Inspect before retrying", message)
+                self.assertNotIn("private value", message)
+            else:
+                self.assertTrue(self.output("reply"))
+                self.assertFalse(self.output("question") or self.output("error"))
         self.assertFalse(self.session.history)
         self.assertEqual(len(self.output("action")), 3)
 
@@ -434,9 +442,10 @@ class ContinuousSession(unittest.IsolatedAsyncioTestCase):
         self.session.heard("start", "")
         self.session.heard("final", "Open that")
         await self.settle()
-        self.assertEqual(self.models.reason.await_args.args[0]["available_ops"], ["ask", "open"])
+        self.assertEqual(self.models.reason.await_args.args[0]["available_ops"], ["fail", "open"])
         self.assertEqual(self.models.reason.await_args.args[1], "")
         self.assertFalse(self.output("action"))
+        self.assertFalse(self.output("question") or self.output("error"))
 
     async def test_takeover_revokes_pending_but_preserves_question_and_utterance(self):
         self.send("say", text="Move to next field")
@@ -489,6 +498,12 @@ class VoiceSummary(unittest.TestCase):
                 record("session_start", 1),
                 record("turn_commit_ms", 2, 600),
                 record("speech_commit", 3),
+                record("speech_backchannel", 3),
+                record("speech_hold_ms", 3, 720),
+                record("speech_decision_ms", 3, 160),
+                record("speech_prediction_lead_ms", 3, 304),
+                record("speech_prediction_reused", 3),
+                record("speech_prediction_ready", 3),
                 record("proposal_open", 3),
                 record("decision_unavailable", 3),
                 record("reasoning_escalation", 3),
@@ -509,6 +524,12 @@ class VoiceSummary(unittest.TestCase):
         )
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["turn_commit_ms"], 600)
+        self.assertEqual(rows[0]["speech_backchannel"], 1)
+        self.assertEqual(rows[0]["speech_hold_ms"], 720)
+        self.assertEqual(rows[0]["speech_decision_ms"], 160)
+        self.assertEqual(rows[0]["speech_prediction_lead_ms"], 304)
+        self.assertEqual(rows[0]["speech_prediction_reused"], 1)
+        self.assertEqual(rows[0]["speech_prediction_ready"], 1)
         self.assertEqual(rows[0]["first_output_ms"], 250)
         self.assertEqual(rows[0]["decision_unavailable"], 1)
         self.assertEqual(rows[0]["reasoning_escalation"], 1)

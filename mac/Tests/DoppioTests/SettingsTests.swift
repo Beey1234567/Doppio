@@ -46,7 +46,7 @@ final class SettingsTests: XCTestCase {
       XCTAssertFalse(model.active)
       presented = false
       model.toggleMic()
-      XCTAssertTrue(presented)
+      XCTAssertFalse(presented)
       model.prepareDesktopLaunch()
       model.startIfReady()
       model.start()
@@ -259,8 +259,15 @@ final class SettingsTests: XCTestCase {
   @MainActor func testSettingsWindowsInBothAppearances() throws {
     var access = DesktopAccess(accessibility: true, screenRecording: false)
     let model = Companion(defaults: try preferences(), readDesktopAccess: { access })
-    model.ready = true
-    model.status = "Ready when you are"
+    model.receive([
+      "event": "ready", "missing": ["tts"],
+      "endpoints": [
+        "reasoning": "gpt-6.1-terra · https://api.openai.com/v1",
+        "decision": "jev-1.14.0 · https://api.typesafe.ai/v1",
+        "asr": "Qwen/Qwen3-ASR-1.7B · ws://127.0.0.1:8001/v1",
+        "tts": "eleven_multilingual_v2 · https://api.elevenlabs.io/v1",
+      ],
+    ])
     XCTAssertEqual(SettingsDashboard(model: model).selected, .general)
     for appearance in [NSAppearance.Name.aqua, .darkAqua] {
       let style = try XCTUnwrap(NSAppearance(named: appearance))
@@ -282,7 +289,7 @@ final class SettingsTests: XCTestCase {
       }
       access = DesktopAccess(accessibility: true, screenRecording: false)
       XCTAssertFalse(model.checkDesktopAccess())
-      let setup = SettingsWindows.permissions(model: model, finishSetup: {})
+      let setup = SettingsWindows.permissions(model: model)
       XCTAssertFalse(setup.styleMask.contains(.closable))
       try inspect(setup, "Setup")
       access = DesktopAccess(accessibility: true, screenRecording: true)

@@ -4,21 +4,111 @@ import Carbon
 /// Bounded plain text entry into individually named fields. Never read or
 /// assign a whole AXValue, press Return or use the clipboard.
 enum FieldWriter {
+  /// Only focused insertion fields with a collapsed selection can survive
+  /// a repaint. The offsets never leave the Mac.
+  struct Caret: Equatable {
+    let id: String
+    let offset: Int
+    let length: Int
+
+    static func read(_ field: Control, on target: Surface) -> Self? {
+      guard field.role == "AXInsertField", field.dialog == nil || field.panelField,
+        focused(field.element, target: target),
+        let offset = RoutineInput.insertionPoint(field.element),
+        let length = Accessibility.attribute(field.element, kAXNumberOfCharactersAttribute) as? Int,
+        offset >= 0, offset <= length
+      else { return nil }
+      return Self(id: field.id, offset: offset, length: length)
+    }
+  }
+
+  /// AX providers can explicitly report an inactive popup. Reject
+  /// unfamiliar representations instead of treating them as absent.
+  private static func inactive(_ value: AnyObject?) -> Bool {
+    guard let value else { return true }
+    if CFGetTypeID(value) == CFBooleanGetTypeID() { return (value as? Bool) == false }
+    return (value as? String)?.lowercased() == "false"
+  }
+
+  /// An insertion editor alone is not a traversal hint. For a nonempty
+  /// web text area require a leaf, excluding nested editable content.
+  static func navigationField(
+    role: String, attributes: [String: AnyObject], browser: Bool, leaf: () -> Bool
+  ) -> Bool {
+    guard attributes[kAXFocusedAttribute] as? Bool == true,
+      attributes[kAXSubroleAttribute] == nil,
+      inactive(attributes[kAXExpandedAttribute]),
+      inactive(attributes["AXHasPopup"]),
+      inactive(attributes["AXPopupValue"]),
+      attributes["AXAutocomplete"] == nil,
+      attributes["AXMarkedTextRange"] == nil,
+      attributes["AXSelectedChildren"].map({ ($0 as? NSArray)?.count == 0 }) ?? true
+    else { return false }
+    switch attributes[kAXRoleAttribute] as? String {
+    case "AXTextField": return role == "AXEmptyField" || role == "AXFocusedField"
+    case "AXTextArea":
+      return browser && role == "AXInsertField"
+        && (attributes[kAXNumberOfCharactersAttribute] as? Int ?? 0) > 0 && leaf()
+    default: return false
+    }
+  }
+
+  /// Batch the attributes into one AX request at discovery and at dispatch.
+  static func tabOrigin(_ field: Control, on target: Surface) -> Bool {
+    let node = field.element
+    let keys = [
+      kAXFocusedAttribute, kAXRoleAttribute, kAXSubroleAttribute, kAXExpandedAttribute,
+      "AXHasPopup", "AXPopupValue", "AXAutocomplete", "AXMarkedTextRange",
+      "AXSelectedChildren", kAXNumberOfCharactersAttribute,
+    ]
+    let reader = AXReader.native(
+      pid: target.pid, deadline: ProcessInfo.processInfo.systemUptime + 0.05)
+    guard !Task.isCancelled, !IsSecureEventInputEnabled(), field.dialog == nil,
+      field.enabled != false, !RoutineInput.sensitive(field.title),
+      let attributes = try? reader.attributes(node, keys),
+      navigationField(
+        role: field.role, attributes: attributes, browser: target.app == Chrome.bundle,
+        leaf: {
+          var count = 0
+          let status = AXUIElementGetAttributeValueCount(
+            node, kAXChildrenAttribute as CFString, &count)
+          return AXReader.confirmedLeaf(status, count: count)
+        }),
+      focused(node, target: target), Accessibility.ownsPoint(field, on: target)
+    else { return false }
+    if target.app == Chrome.bundle {
+      guard let document = Accessibility.document(target),
+        let page = Accessibility.attribute(document, kAXURLAttribute) as? URL,
+        Chrome.safeLink(page), field.role != "AXInsertField" || !Chrome.hasEditor(page),
+        let owner = Accessibility.webAncestor(node, pid: target.pid), CFEqual(document, owner)
+      else { return false }
+    }
+    return !Task.isCancelled && Surface.front() == target
+  }
+
+  static func navigationOrigin(_ action: Message) throws -> String? {
+    guard action["origin"] != nil else { return nil }
+    guard action["key"] as? String == "tab", let mods = action["modifiers"] as? [String],
+      mods.isEmpty || mods == ["shift"], let id = action["origin"] as? String,
+      id.utf8.count == 16, id.allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isUppercase })
+    else { throw Failure("Invalid navigation binding") }
+    return id
+  }
+
   /// A caret can blink during AX discovery. Wait only before the first host
   /// effect, and only for the exact original image on the same surface.
   @MainActor static func awaitReview(
     _ reviewed: Snapshot, current: () -> Snapshot?, valid: () -> Bool,
     timeout: Duration = .milliseconds(750)
   ) async throws {
-    let deadline = ContinuousClock.now.advanced(by: timeout)
-    while true {
-      try Task.checkCancellation()
-      guard valid(), reviewed.foreground, let actual = current(),
-        actual.foreground, reviewed.surface == actual.surface, actual.seq >= reviewed.seq
-      else { throw Failure("View changed before dispatch") }
-      if actual.digest == reviewed.digest { return }
-      guard ContinuousClock.now < deadline else { throw Failure("View changed before dispatch") }
-      try await Task.sleep(for: .milliseconds(16))
+    do {
+      try await ReviewedScene.wait(
+        for: reviewed, compareImage: true, current: current, timeout: timeout
+      ) {
+        guard valid() else { throw Failure("View changed before dispatch") }
+      }
+    } catch let failure as Failure where failure.message == "Review foreground changed" {
+      throw Failure("Foreground required")
     }
   }
 
@@ -104,12 +194,24 @@ enum FieldWriter {
   /// Spend the input deadline on the requested IDs. Keep field identity,
   /// document, URL and hit-test checks identical across discovery paths.
   /// All probes are read-only and precede the first focus or text event.
-  private static func discover(_ entries: [Entry], on target: Surface) -> [Control] {
+  private static func discover(_ entries: [Entry], on target: Surface, points: [String: CGPoint])
+    -> [Control]
+  {
     guard target.app == Chrome.bundle else { return Accessibility.visible(target) }
     guard Surface.front() == target, let root = Accessibility.document(target),
       let page = Accessibility.attribute(root, kAXURLAttribute) as? URL, Chrome.safeLink(page)
     else { return [] }
     let requested = Set(entries.map(\.id))
+    if entries.count == 1, let point = points[entries[0].id] {
+      let fields = Accessibility.scan(
+        target, documentRoot: root, discovery: .nearbyFields, fieldPoint: point
+      ).controls
+      guard !Task.isCancelled, !IsSecureEventInputEnabled(), Surface.front() == target,
+        let current = Accessibility.document(target), CFEqual(current, root),
+        Accessibility.attribute(current, kAXURLAttribute) as? URL == page
+      else { return [] }
+      if fields.count == 1, fields[0].id == entries[0].id { return fields }
+    }
     let modes: [Accessibility.Discovery] =
       entries.count == 1
       ? [.focusedField, .nearbyFields, .all] : [.nearbyFields, .all]
@@ -124,38 +226,54 @@ enum FieldWriter {
     return []
   }
 
-  static func resolve(_ entries: [Entry], in target: Surface) async throws -> [Control] {
-    let fields = await Task.detached { discover(entries, on: target) }.value
+  @MainActor static func resolve(
+    _ entries: [Entry], in target: Surface, points: [String: CGPoint] = [:],
+    uncover: ([CGPoint]) -> Void = { _ in }
+  ) async throws -> [Control] {
+    let fields = await Task.detached { discover(entries, on: target, points: points) }.value
     try Task.checkCancellation()
+    let requested = Set(entries.map(\.id))
+    uncover(fields.filter { requested.contains($0.id) }.map(\.point))
     return try entries.map { entry in
       let matches = fields.filter { $0.id == entry.id && $0.role == entry.requiredRole }
       guard matches.count == 1, let match = matches.first,
         !RoutineInput.sensitive(match.title), target.app != "com.apple.PhotoBooth"
       else { throw Failure("Field changed or unavailable") }
-      // Suggestions and chips may cover the geometric center. An alternate
-      // point must hit the very same native node, never a similarly named field.
-      var points = [match.point]
-      if target.app == Chrome.bundle, let rect = BrowserFields.bounds(of: match.element) {
-        points += insets(rect.intersection(target.bounds))
-      }
-      for point in points {
-        let candidate = Control(
+      guard match.dialog == nil || match.panelField else { throw Failure("Field is blocked") }
+      func candidate(_ point: CGPoint) -> Control {
+        Control(
           id: match.id, role: match.role, title: match.title,
-          point: point, element: match.element)
-        guard Accessibility.ownsPoint(candidate, on: target),
+          point: point, element: match.element, dialog: match.dialog, enabled: match.enabled,
+          panelField: match.panelField)
+      }
+      let point = verifiedPoint(
+        match.point, bounds: BrowserFields.bounds(of: match.element)?.intersection(target.bounds)
+      ) { point in
+        if target.app == Chrome.bundle,
+          !BrowserFields.matches(candidate(point), hit: BrowserFields.named(at: point, on: target))
+        {
+          return false
+        }
+        guard Accessibility.ownsPoint(candidate(point), on: target),
           let hit = RoutineInput.inspect(target, at: point), hit.editable,
           hit.label == match.title,
           !entry.insertion || (target.app == Chrome.bundle && hit.role == "AXTextArea")
-        else { continue }
-        if target.app == Chrome.bundle {
-          guard let field = BrowserFields.at(point, on: target),
-            CFEqual(field.element, match.element)
-          else { continue }
-        }
-        return candidate
+        else { return false }
+        return true
       }
-      throw Failure("Field changed or unavailable")
+      guard let point else { throw Failure("Field changed or unavailable") }
+      return candidate(point)
     }
+  }
+
+  /// A panel or suggestion may cover the center of a native or web field.
+  /// Only probe inside the original field and verify ownership at every point.
+  static func verifiedPoint(
+    _ center: CGPoint, bounds: @autoclosure () -> CGRect?, matches: (CGPoint) -> Bool
+  ) -> CGPoint? {
+    if matches(center) { return center }
+    guard let rect = bounds(), rect.contains(center) else { return nil }
+    return insets(rect).first(where: matches)
   }
 
   static func insets(_ rect: CGRect) -> [CGPoint] {
@@ -185,6 +303,30 @@ enum FieldWriter {
     return true
   }
 
+  /// In an empty native field all click positions mean the same caret.
+  /// Keep ordinary pointer semantics for text, selection, popups and browser chrome.
+  static func clickTarget(at point: CGPoint, on target: Surface) -> Control? {
+    if target.app == Chrome.bundle { return BrowserFields.at(point, on: target) }
+    guard target.app != "com.apple.Safari", !IsSecureEventInputEnabled(),
+      let item = RoutineInput.inspect(target, at: point), item.role == "AXTextField",
+      item.editable, !RoutineInput.sensitive(item.label)
+    else { return nil }
+    let app = AXUIElementCreateApplication(target.pid)
+    AXUIElementSetMessagingTimeout(app, 0.05)
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
+      let hit, let node = BrowserFields.field(hit, pid: target.pid),
+      Accessibility.attribute(node, kAXRoleAttribute) as? String == "AXTextField",
+      Accessibility.attribute(node, kAXSubroleAttribute) == nil,
+      Accessibility.attribute(node, kAXEnabledAttribute) as? Bool == true, empty(node),
+      let owner = Accessibility.attribute(node, kAXWindowAttribute),
+      let front = Accessibility.attribute(app, kAXFocusedWindowAttribute), CFEqual(owner, front)
+    else { return nil }
+    let field = Control(
+      id: "", role: "AXFocusTarget", title: item.label, point: point, element: node)
+    return Accessibility.ownsPoint(field, on: target) ? field : nil
+  }
+
   @MainActor static func focus(
     _ field: Control, target: Surface, valid: () -> Bool, didPost: () -> Void = {}
   ) async throws -> UInt64? {
@@ -205,7 +347,8 @@ enum FieldWriter {
         AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanTrue)
           == .success
       else { throw Failure("Cannot focus the requested field") }
-      posted = nil
+      posted = HostClock.nowNS
+      didPost()
     }
     for _ in 0..<20 {
       try await Task.sleep(for: .milliseconds(15))
@@ -213,6 +356,16 @@ enum FieldWriter {
       if focused(node, target: target) { return posted }
     }
     throw Failure("Cannot focus the requested field")
+  }
+
+  static func samePanel(_ field: Control, on target: Surface) -> Bool {
+    guard let dialog = field.dialog else { return !field.panelField }
+    guard field.panelField, target.app == Chrome.bundle, let root = Accessibility.document(target),
+      let url = Accessibility.attribute(root, kAXURLAttribute) as? URL, Chrome.safeLink(url)
+    else { return false }
+    let reader = AXReader.native(
+      pid: target.pid, deadline: ProcessInfo.processInfo.systemUptime + 0.12)
+    return (try? reader.fieldPanel(field.element, root: root)) == dialog
   }
 
   static func confirmed(
@@ -227,19 +380,30 @@ enum FieldWriter {
 
   @MainActor static func insert(
     _ entries: [Entry], fields: [Control], target: Surface,
+    expectedCaret: Caret? = nil,
+    starting: () -> Void = {},
+    completed: (Int) -> Void = { _ in },
     valid: () -> Bool
   ) async throws -> (info: String, proof: FieldRevision.Proof?) {
     guard fields.count == entries.count else { throw Failure("Missing field") }
-    for (entry, field) in zip(entries, fields) {
+    for (index, pair) in zip(entries, fields).enumerated() {
+      let (entry, field) = pair
       let node = field.element
       guard valid(), !IsSecureEventInputEnabled(), entry.id == field.id,
-        field.role == entry.requiredRole, Accessibility.ownsPoint(field, on: target),
+        field.role == entry.requiredRole, samePanel(field, on: target),
+        target.app != Chrome.bundle
+          || BrowserFields.matches(field, hit: BrowserFields.named(at: field.point, on: target)),
+        Accessibility.ownsPoint(field, on: target),
+        expectedCaret == nil || Caret.read(field, on: target) == expectedCaret,
         entry.insertion || empty(node)
       else { throw Failure("Field changed. Check for partial input.") }
+      starting()
       _ = try await focus(field, target: target, valid: valid)
       let length = Accessibility.attribute(node, kAXNumberOfCharactersAttribute) as? Int
-      guard valid(), focused(node, target: target), entry.insertion || empty(node),
-        let caret = RoutineInput.insertionPoint(node)
+      guard valid(), samePanel(field, on: target), focused(node, target: target),
+        entry.insertion || empty(node),
+        let caret = RoutineInput.insertionPoint(node),
+        expectedCaret == nil || expectedCaret?.offset == caret && expectedCaret?.length == length
       else {
         throw Failure("Field focus changed. Check for partial input.")
       }
@@ -285,6 +449,7 @@ enum FieldWriter {
         }
       }
       guard checked else { throw Failure("Field length unconfirmed. Inspect before continuing.") }
+      if index + 1 < entries.count { completed(index + 1) }
     }
     return (
       "Inserted plain text in \(entries.count) fields. Caret movement checked. Nothing submitted.",

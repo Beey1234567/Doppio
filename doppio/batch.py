@@ -53,6 +53,8 @@ async def transcribe(http, cfg, raw):
 
 
 async def listen(http, cfg, queue, emit, detector, metric=lambda name, ms: None, *, short_turn=None):
+    # Keep the public keyword for existing callers. DoppioTurn has no independent
+    # validity score, so a short-turn hint cannot bypass the ordinary pause policy.
     await segments.listen(
         cfg,
         queue,
@@ -60,7 +62,6 @@ async def listen(http, cfg, queue, emit, detector, metric=lambda name, ms: None,
         detector,
         lambda raw: transcribe(http, cfg, raw),
         metric,
-        short_turn=short_turn,
     )
 
 
@@ -89,7 +90,21 @@ def phrases(text):
         limit = size // 3 if re.search(r"[\u3040-\u9fff\uac00-\ud7a3]", text[:size]) else size
         end = min(limit, len(text))
         sentence = re.search(r"[。！？；]|[.!?;](?=\s|$)", text)
-        if sentence and sentence.end() <= end:
+        # For the first batch only, start a long reply at a natural clause
+        # boundary. Keep short sentences and unbroken words intact.
+        clause = None
+        if size == 110 and len(text) > limit * 3 // 4:
+            clause = next(
+                (
+                    m.end()
+                    for m in re.finditer(r"[，、：]|[,:](?=\s)|\s[–—]\s", text[:end])
+                    if limit // 4 <= m.end() <= limit * 2 // 3
+                ),
+                None,
+            )
+        if clause and (not sentence or sentence.end() > limit * 3 // 4):
+            end = clause
+        elif sentence and sentence.end() <= end:
             end = sentence.end()
         elif end < len(text):
             pauses = [m.end() for m in re.finditer(r"[，、：]|[,：:](?=\s)|\s[–—]\s", text[:end])]
@@ -190,9 +205,9 @@ def voice_for_reply(cfg, text):
         and re.search(r"[\u3400-\u9fff]", text)
         and not re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text)
     ):
-        if cfg.mandarin_reference is not None:
+        if cfg.wire == "batch" and cfg.mandarin_reference is not None:
             return cfg.model_copy(update={**cfg.mandarin_reference.model_dump(), "language": "Chinese"})
-        if cfg.mandarin_voice and not cfg.reference_wav:
+        if cfg.mandarin_voice and (cfg.wire != "batch" or not cfg.reference_wav):
             return cfg.model_copy(update={"voice": cfg.mandarin_voice, "language": "Chinese"})
     return cfg
 

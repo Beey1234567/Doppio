@@ -6,12 +6,24 @@ import unittest
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock, patch
 
-from doppio.domain.decisions import Rejected, Uncertain, question
+from doppio.core.intent import classify
+from doppio.core.shortcuts import DirectChoices
+from doppio.core.workflows.windows import WindowRoute
+from doppio.domain.context import Frame
+from doppio.domain.decisions import (
+    MissingTarget,
+    PolicyDenied,
+    Rejected,
+    Uncertain,
+    UnclearTextEdit,
+    question,
+)
+from doppio.domain.events import WindowEntry
 from doppio.providers.choices import Abstained, Choices
 from doppio.providers.desktop import DesktopModels
 from doppio.providers.http import check_model_response
-from doppio.providers.responses import Responses
-from tests.test_backend import config
+from doppio.providers.responses import Responses, plan_schema
+from tests.test_backend import config, plan
 
 
 class ReasoningEscalation(unittest.IsolatedAsyncioTestCase):
@@ -23,6 +35,404 @@ class ReasoningEscalation(unittest.IsolatedAsyncioTestCase):
             "pick": question("Which?", {"a0": "Visible button", "none": "No target"}),
             "check_a0": question("Safe?", {"allow": "Safe", "deny": "Unsafe"}),
         }
+
+    def test_openrouter_default_and_action_schema_are_scoped_to_this_turn(self):
+        reasoner = config().reasoning
+        self.assertTrue(reasoner.openrouter)
+        self.assertEqual(reasoner.model, "deepseek/deepseek-v4.1-flash-1214")
+        self.assertEqual(reasoner.key_env, "OPENROUTER_API_KEY")
+        self.assertEqual(reasoner.effort, "none")
+        schema = plan_schema(("press", "done"))
+        self.assertEqual(set(schema["$defs"]), {"Press", "Finish"})
+        self.assertEqual(schema["$defs"]["Finish"]["properties"]["op"]["enum"], ["done"])
+        refs = schema["properties"]["alternatives"]["items"]["anyOf"]
+        self.assertEqual({entry["$ref"] for entry in refs}, {"#/$defs/Press", "#/$defs/Finish"})
+        read_only = plan_schema(("ask", "done"))
+        self.assertEqual(set(read_only["$defs"]), {"Finish"})
+        self.assertEqual(read_only["$defs"]["Finish"]["properties"]["op"]["enum"], ["ask", "done"])
+        self.assertEqual(schema["$defs"]["Finish"]["properties"]["op"]["enum"], ["done"])
+
+    async def test_missing_router_resolves_history_in_the_same_request(self):
+        self.gateway.memory = lambda: {"tasks": {"recent": [{"id": "t4", "window": "w1"}]}}
+        questions = {
+            "window": question("Where?", {"w0": "Current", "w1": "Earlier"}),
+            "look_back": question("Task?", {"t4": "Original task", "new": "Independent"}),
+        }
+        self.gateway._decision.ask.side_effect = Rejected("Unavailable")
+        self.gateway._reasoning.resolve.return_value = {"window": "w1", "look_back": "t4"}
+        result = await self.gateway.ask({}, questions)
+        self.assertEqual(result, {"window": "w1", "look_back": "t4"})
+        self.gateway._reasoning.resolve.assert_awaited_once()
+        evidence, menu = self.gateway._reasoning.resolve.await_args.args[:2]
+        self.assertEqual(evidence["session_memory"], self.gateway.memory())
+        self.assertEqual(menu, questions)
+
+        self.gateway._reasoning.resolve.reset_mock()
+        self.gateway._decision.ask.side_effect = Abstained({"window": "w0"})
+        result = await self.gateway.ask({}, questions)
+        self.assertEqual(result["window"], "w0")
+        self.gateway._reasoning.resolve.assert_not_awaited()
+
+    async def test_interruption_abstention_requires_valid_review(self):
+        menu = {
+            "interruption": question("Effect?", {"interrupt": "Stop", "background": "Side conversation"})
+        }
+        self.gateway._decision.ask.side_effect = Abstained({})
+        self.gateway._reasoning.resolve.return_value = {"interruption": "approve"}
+        with self.assertRaises(Rejected):
+            await self.gateway.ask({}, menu)
+        self.gateway._reasoning.resolve.assert_awaited_once()
+
+    async def test_local_operation_needs_a_positive_foreground_vote_or_full_resolution(self):
+        context = dict(source="typed", front_choice="w1", unique_choices=[], foreground_editor="Editor")
+        menu = {
+            "window": question(
+                "Window", {"w0": "Writer 2", "w1": "Writer 1 in front", "ask": "Unknown"}
+            ),
+            "visibility": question("Show?", {"inspect": "Keep", "present": "Raise"}),
+            "distinction": question("Which?", {"front": "Front", "unclear": "Unclear"}),
+        }
+        questions = menu | {
+            "routing": question("Route", {"general": "Existing", "launch": "New"}),
+            "direct_target": question("Target", {"range": "Text", "plan": "Other"}),
+            "direct_scope": question("Operation", {"single": "Single", "other": "Other"}),
+        }
+        local = dict(routing="general", direct_target="range", direct_scope="single")
+        self.gateway._decision.ask.return_value = local | dict(
+            window="w1", distinction="front", visibility="inspect"
+        )
+        result = await self.gateway.ask(context, questions)
+        self.assertEqual(result, local | dict(window="w1", distinction="front", visibility="inspect"))
+        self.assertEqual(set(self.gateway._decision.ask.await_args.args[1]), set(questions))
+        self.gateway._reasoning.resolve.assert_not_awaited()
+        for partial in ({}, {"window": "ask"}, {"direct_scope": "other"}):
+            self.gateway._decision.ask.side_effect = Abstained(local | partial)
+            self.gateway._reasoning.resolve.return_value = dict(
+                window="ask", distinction="unclear", visibility="inspect"
+            )
+            result = await self.gateway.ask(context, questions)
+            self.assertEqual(result["window"], "ask")
+            self.assertEqual(self.gateway._reasoning.resolve.await_args.args[1], menu)
+        self.gateway._decision.ask.side_effect = None
+        self.gateway._decision.ask.return_value = local | dict(
+            window="w1", distinction="front", visibility="inspect"
+        )
+        await self.gateway.ask(
+            context | {"pending_question": {"question": "Which document?"}}, questions
+        )
+        self.assertEqual(self.gateway._decision.ask.await_args.args[1], questions)
+
+    async def test_duplicate_documents_require_positive_local_operation_and_target(self):
+        state = dict(source="typed", front_choice="w0", unique_choices=[], foreground_editor="Editor")
+        windows = {
+            "window": question("Where?", {"w0": "Editor 1", "w1": "Editor 2", "ask": "Unknown"}),
+            "visibility": question("Show?", {"inspect": "Keep", "present": "Raise"}),
+            "distinction": question("Which?", {"front": "Current", "unclear": "Unknown"}),
+        }
+        menu = windows | {
+            "routing": question("Route", {"general": "Here", "guide": "Point only"}),
+            "document": question("Operation", {"scroll_down": "Down", "plan": "Other"}),
+            "lines": question("Lines", {"n5": "Five", "other": "Other"}),
+        }
+        vote = dict(routing="general", document="scroll_down", lines="n5")
+        self.gateway._decision.ask.return_value = vote | dict(
+            window="w0", visibility="inspect", distinction="front"
+        )
+        result = await self.gateway.ask(state, menu)
+        self.assertEqual((result["window"], result["distinction"]), ("w0", "front"))
+        self.assertIn("window", self.gateway._decision.ask.await_args.args[1])
+        self.gateway._reasoning.resolve.assert_not_awaited()
+        for changes in [
+            {"window": "ask"},
+            {"document": "plan"},
+            {"lines": "other"},
+            {"routing": "guide"},
+        ]:
+            self.gateway._decision.ask.side_effect = Abstained(vote | changes)
+            self.gateway._reasoning.resolve.return_value = dict(
+                window="ask", visibility="inspect", distinction="unclear"
+            )
+            self.assertEqual((await self.gateway.ask(state, menu))["window"], "ask")
+            self.assertEqual(self.gateway._reasoning.resolve.await_args.args[1], windows)
+        self.gateway._decision.ask.side_effect = None
+        self.gateway._decision.ask.return_value = dict(
+            window="w1", visibility="present", distinction="previous", routing="general", document="plan"
+        )
+        await self.gateway.ask(state | {"last_task_choice": "w1"}, menu)
+        self.assertEqual(self.gateway._decision.ask.await_args.args[1], menu)
+
+    async def test_route_hint_alone_can_abstain_only_with_positive_result_and_window(self):
+        entries = tuple(WindowEntry(key=c * 16, name="Studio", front=c == "a") for c in "ab")
+        frame = Frame(1, "w", "studio", "private pixels", 1, target=entries[0].key)
+        button = {"id": "c" * 16, "role": "AXButton", "label": "Refresh"}
+        text = "Refresh the current preview"
+        positive = dict(
+            window="w0",
+            distinction="front",
+            visibility="inspect",
+            direct_target="button",
+            button_goal="outcome",
+            direct_scope="outcome",
+        )
+        for changes in (
+            {},
+            {"window": "ask"},
+            {"window": None},
+            {"direct_scope": None},
+            {"direct_scope": "other"},
+            {"button_goal": None},
+            {"button_goal": "gesture"},
+            {"direct_target": None},
+            {"direct_target": "plan"},
+            {"routing": "navigate"},
+        ):
+            with self.subTest(changes=changes):
+                self.gateway._reasoning.resolve.reset_mock()
+
+                async def resolve(state, pending, image, fmt):
+                    self.assertIn("window", pending)
+                    self.assertFalse(image)
+                    choices = dict(
+                        routing="general",
+                        window="ask",
+                        visibility="inspect",
+                        distinction="unclear",
+                        button_goal="plan",
+                        direct_scope="other",
+                        direct_target="plan",
+                    )
+                    return {key: choices[key] for key in pending}
+
+                self.gateway._reasoning.resolve.side_effect = resolve
+                votes = {k: v for k, v in (positive | changes).items() if v}
+                if changes:
+                    for key in ("window", "distinction", "visibility"):
+                        votes.pop(key, None)
+                self.gateway._decision.ask.side_effect = Abstained(votes)
+                route = WindowRoute.snapshot(frame, entries, None)
+                direct = DirectChoices.snapshot(text, frame, {"chrome"}, [button])
+                await classify(
+                    self.gateway,
+                    text,
+                    "typed",
+                    "",
+                    False,
+                    [],
+                    continuous=True,
+                    windows=route,
+                    direct=direct,
+                )
+                if changes:
+                    self.gateway._reasoning.resolve.assert_awaited_once()
+                    self.assertEqual(route.choice, "ask")
+                else:
+                    self.gateway._reasoning.resolve.assert_not_awaited()
+                    self.assertEqual(route.choice, "w0")
+                    self.assertTrue(direct.outcome)
+                    self.assertEqual(direct.action.id, button["id"])
+
+    async def test_partial_button_and_unresolved_window_share_one_resolution(self):
+        q = {
+            k: question(k, {v: v})
+            for k, v in dict(
+                routing="general",
+                direct_target="button",
+                direct_scope="outcome",
+                button_goal="outcome",
+                window="w1",
+                visibility="inspect",
+            ).items()
+        }
+        self.gateway._decision.ask.side_effect = Abstained(
+            dict(routing="general", direct_target="button", button_goal="outcome")
+        )
+        missing = dict(direct_scope="outcome", window="w1", visibility="inspect")
+        self.gateway._reasoning.resolve.return_value = missing
+        result = await self.gateway.ask({"source": "typed"}, q)
+        self.assertEqual(result["direct_scope"], "outcome")
+        self.gateway._reasoning.resolve.assert_awaited_once()
+        self.assertEqual(set(self.gateway._reasoning.resolve.await_args.args[1]), set(missing))
+
+        self.gateway._decision.ask.side_effect = Abstained(
+            dict(routing="general", direct_target="button")
+        )
+        self.gateway._reasoning.resolve.reset_mock()
+        self.gateway._reasoning.resolve.return_value = missing | {"button_goal": "outcome"}
+        result = await self.gateway.ask({"source": "typed"}, q)
+        self.assertEqual(result["button_goal"], "outcome")
+        self.gateway._reasoning.resolve.assert_awaited_once()
+        self.assertEqual(
+            set(self.gateway._reasoning.resolve.await_args.args[1]), set(missing) | {"button_goal"}
+        )
+
+    async def test_dialog_resolves_only_selected_control_and_never_overrides_a_veto(self):
+        self.gateway.config.decision.images = True
+        state = dict(verify_outcome=True, indexed_prompt=True)
+        questions = {
+            "next_button": question("Which?", dict(b0="Apply", b1="Cancel", plan="Plan")),
+            "after_press": question("Effect?", dict(inspect="Inspect", admin="Admin")),
+        }
+        for key in ("b0", "b1"):
+            questions["check_" + key] = question("Safe?", dict(allow="Safe", deny="Unsafe"))
+            questions["scope_" + key] = question("Scope?", dict(routine="Routine", unverified="Unknown"))
+        choice = dict(next_button="b0", after_press="inspect", check_b0="allow")
+        for votes in (
+            dict(next_button="plan"),
+            dict(next_button="b0", check_b0="deny"),
+            choice | dict(scope_b0="routine"),
+        ):
+            self.gateway._decision.ask.side_effect = Abstained(votes)
+            self.assertEqual(await self.gateway.ask(state, questions, "image"), votes)
+        self.gateway._reasoning.resolve.assert_not_called()
+        self.gateway._decision.ask.side_effect = Abstained(choice)
+        self.gateway._reasoning.resolve.return_value = {"scope_b0": "routine"}
+        await self.gateway.ask(state, questions, "image")
+        context, pending, image, _ = self.gateway._reasoning.resolve.await_args.args
+        self.assertEqual(context["button_label"], "Apply")
+        self.assertEqual(set(pending), {"scope_b0"})
+        self.assertEqual(image, "image")
+
+    async def test_in_place_task_cannot_turn_into_web_search_on_planner_disagreement(self):
+        proposal = plan("search", query="Example")
+        proposal._reasoned = True
+        self.gateway._decision.ask.side_effect = Abstained(
+            dict(web_task="no", matches="yes", safe="allow")
+        )
+        with self.assertRaises(MissingTarget):
+            await self.gateway.select(
+                proposal, dict(current_request="Restart this workspace", continuous=True, source="typed")
+            )
+        self.assertIsNone(proposal._routine)
+        self.gateway._reasoning.resolve.assert_not_called()
+
+    async def test_exact_text_does_not_spend_a_resolution_after_a_binding_veto(self):
+        self.gateway.config.decision.images = True
+        state = dict(current_request="Select Rive", available_ops=["select_text"], source="typed")
+        for fixed, error, metric in [
+            (dict(safe="allow", matches="no"), UnclearTextEdit, "text_match_failed"),
+            (dict(safe="deny", matches="yes"), PolicyDenied, "text_safety_failed"),
+            (dict(scope_a0="unverified", safe="allow"), MissingTarget, "text_scope_failed"),
+            (dict(matches="no"), PolicyDenied, "text_match_failed"),
+        ]:
+            with self.subTest(fixed=fixed):
+                self.gateway.metric.reset_mock()
+                self.gateway._decision.ask.side_effect = Abstained(fixed)
+                proposal = plan("select_text", text="Rive")
+                proposal._reasoned = True
+                with self.assertRaises(error):
+                    await self.gateway.select(proposal, state, "image")
+                self.gateway.metric.assert_any_call(metric, 1)
+                self.gateway.metric.assert_any_call("text_resolution_skipped", 1)
+                self.assertIsNone(proposal._routine)
+        self.gateway._reasoning.resolve.assert_not_awaited()
+
+    async def test_text_abstention_preserves_visual_evidence_and_records_deciding_role(self):
+        self.gateway.config.decision.images = True
+        self.gateway._decision.ask.side_effect = Abstained(dict(safe="allow", scope_a0="routine"))
+        self.gateway._reasoning.resolve.return_value = {"matches": "no"}
+        state = dict(current_request="Italicize Rive", available_ops=["select_text"], source="typed")
+        with self.assertRaises(UnclearTextEdit):
+            await self.gateway.select(plan("select_text", text="Rive"), state, "image")
+        evidence, questions, image, _ = self.gateway._reasoning.resolve.await_args.args
+        self.assertEqual(set(questions), {"matches"})
+        self.assertEqual(image, "image")
+        self.assertEqual(evidence["current_request"], state["current_request"])
+        self.assertIsNone(evidence["requested_style"])
+        self.gateway.metric.assert_any_call("text_plan_select_only", 1)
+        self.gateway.metric.assert_any_call("text_match_pending", 1)
+        self.gateway.metric.assert_any_call("text_match_reasoned_no", 1)
+
+    async def test_separate_goal_timing_includes_the_reasoner(self):
+        self.gateway._decision.ask.side_effect = Abstained({})
+        self.gateway._reasoning.resolve.return_value = {"goal": "outcome"}
+        await self.gateway.ask(
+            dict(current_request="Fit the document"),
+            {"goal": question("Extent?", {"outcome": "Result", "gesture": "Physical input"})},
+        )
+        self.gateway.metric.assert_any_call("goal_vote_outcome", 1)
+        self.gateway.metric.assert_any_call("goal_scope_text", 1)
+        timings = {name: ms for (name, ms), _ in self.gateway.metric.call_args_list}
+        self.assertGreaterEqual(timings["goal_intent_ms"], timings["reasoning_resolved_ms"])
+        self.assertNotIn("goal_completion_ms", timings)
+
+    async def test_only_standalone_goal_resolution_can_omit_visual_context(self):
+        goal = question("Extent?", {"outcome": "Result", "gesture": "Physical input"})
+        safety = question("Safe?", {"allow": "OK", "deny": "Risk"})
+        for extra, mixed in [({}, False), (dict(pending_question="Earlier"), False), ({}, True)]:
+            state = dict(current_request="Fit the document", reply="untrusted", **extra)
+            self.gateway._decision.ask.side_effect = Abstained({} if mixed else {"safe": "allow"})
+            self.gateway._reasoning.resolve.return_value = (
+                {"goal": "outcome", "safe": "allow"} if mixed else {"goal": "outcome"}
+            )
+            await self.gateway.ask(state, {"goal": goal, "safe": safety}, "pixels")
+            evidence, _, image, _ = self.gateway._reasoning.resolve.await_args.args
+            if extra or mixed:
+                self.assertEqual((evidence, image), (state, "pixels"))
+            else:
+                self.assertEqual((evidence, image), ({"current_request": "Fit the document"}, ""))
+
+    async def test_outcome_safety_denial_precedes_any_completion_resolution(self):
+        self.gateway.config.decision.images = True
+        self.gateway._decision.ask.side_effect = Abstained({"safe": "deny"})
+        votes = await self.gateway.ask(
+            {"verify_outcome": True},
+            {
+                "completion": question("Done?", {"complete": "Yes", "inspect": "No"}),
+                "safe": question("Local?", {"allow": "Yes", "deny": "No"}),
+            },
+            "comparison",
+        )
+        self.assertEqual(votes, {"safe": "deny"})
+        timings = {name: ms for (name, ms), _ in self.gateway.metric.call_args_list}
+        self.assertGreaterEqual(timings["goal_completion_ms"], 0)
+        self.assertNotIn("goal_intent_ms", timings)
+        self.gateway._reasoning.resolve.assert_not_awaited()
+
+    async def test_foreground_result_and_launch_conflict_is_resolved_with_window_evidence(self):
+        entries = tuple(WindowEntry(key=c * 16, name="Studio", front=c == "a") for c in "ab")
+        frame = Frame(1, "w", "studio", "private image", 1, target=entries[0].key)
+        button = {"id": "c" * 16, "role": "AXButton", "label": "N or R New Session"}
+        text = "Start a new session"
+        for window, distinction in (("w0", "front"), ("ask", "unclear")):
+            route = WindowRoute.snapshot(frame, entries, None)
+            direct = DirectChoices.snapshot(text, frame, {"chrome"}, [button])
+            self.gateway._decision.ask.return_value = dict(
+                routing="launch",
+                direct_target="button",
+                direct_scope="outcome",
+                button_goal="outcome",
+                window="none",
+                visibility="inspect",
+                distinction="unclear",
+            )
+            self.gateway._reasoning.resolve.return_value = dict(
+                routing="general", window=window, visibility="inspect", distinction=distinction
+            )
+            intent = await classify(
+                self.gateway, text, "typed", "", False, [], continuous=True, windows=route, direct=direct
+            )
+            self.assertEqual(intent, "command")
+            state, pending, image, _ = self.gateway._reasoning.resolve.await_args.args
+            self.assertEqual(set(pending), {"routing", "window", "visibility", "distinction"})
+            self.assertEqual(state["foreground_button"], "New Session")
+            self.assertEqual(image, "")
+            self.assertNotIn(button["id"], str(state))
+            self.assertEqual(route.choice, window)
+            self.assertTrue(direct.outcome)
+
+    async def test_nominated_button_still_requires_an_independent_stop_decision(self):
+        frame = Frame(1, "w", "studio", "private image", 1)
+        button = {"id": "c" * 16, "role": "AXButton", "label": "New Session"}
+        text = "Start a new session"
+        direct = DirectChoices.snapshot(text, frame, {"chrome"}, [button])
+        self.gateway._decision.ask.side_effect = Abstained(
+            dict(routing="general", direct_target="button", direct_scope="single")
+        )
+        self.gateway._reasoning.resolve.return_value = dict(button_goal="outcome")
+        await classify(self.gateway, text, "typed", "", False, [], continuous=True, direct=direct)
+        self.assertEqual(set(self.gateway._reasoning.resolve.await_args.args[1]), {"button_goal"})
+        self.assertEqual(direct.action.id, button["id"])
+        self.assertTrue(direct.outcome)
 
     async def test_partial_answer_keeps_explicit_stop_and_does_not_pass_untrusted_scores(self):
         self.gateway._decision.ask.side_effect = Abstained({"check_a0": "deny"})
@@ -74,14 +484,13 @@ class ReasoningEscalation(unittest.IsolatedAsyncioTestCase):
         questions = {
             "safe": question("Safe?", {"allow": "Yes", "deny": "No"}),
             "release": question("Requested?", {"yes": "Yes", "no": "No"}),
-            "scope_a0": question("Scope?", {"confirm": "Review", "routine": "Routine"}),
+            "scope_a0": question("Scope?", {"admin": "System change", "routine": "Routine"}),
             "activate": question("Which?", {"none": "None", "b0": "First"}),
         }
-        fixed = {"safe": "deny", "release": "no", "scope_a0": "confirm"}
+        fixed = {"safe": "deny", "release": "no", "scope_a0": "admin"}
         self.gateway._decision.ask.return_value = {**fixed, "activate": "none"}
-        self.gateway._reasoning.resolve.return_value = {"activate": "b0"}
-        self.assertEqual(await self.gateway.ask({}, questions), {**fixed, "activate": "b0"})
-        self.assertEqual(set(self.gateway._reasoning.resolve.await_args.args[1]), {"activate"})
+        self.assertEqual(await self.gateway.ask({}, questions), {**fixed, "activate": "none"})
+        self.gateway._reasoning.resolve.assert_not_awaited()
 
     async def test_interruption_cancels_the_inflight_reasoner(self):
         entered, stopped = asyncio.Event(), asyncio.Event()
@@ -142,17 +551,20 @@ class ReasoningEscalation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["intent"], "ignore")
         self.gateway._reasoning.resolve.assert_awaited_once()
 
-    async def test_front_unique_window_alone_can_skip_inapplicable_questions(self):
+    async def test_front_unique_window_still_needs_visibility_for_later_focus_loss(self):
         context = {"source": "typed", "front_choice": "w0", "unique_choices": ["w0"]}
         questions = {
             "window": question("Window?", {"w0": "First", "w1": "Second"}),
-            "visibility": question("Show?", {"inspect": "Keep", "present": "Raise"}),
+            "visibility": question(
+                "Show?", {"inspect": "Keep", "prefer": "Try covered", "present": "Raise"}
+            ),
             "distinction": question("Which?", {"unclear": "Unclear", "position": "Ordinal"}),
         }
         self.gateway._decision.ask.side_effect = Abstained({"window": "w0"})
+        self.gateway._reasoning.resolve.return_value = {"visibility": "prefer"}
         result = await self.gateway.ask(context, questions)
-        self.assertEqual(result, {"window": "w0", "visibility": "inspect", "distinction": "unclear"})
-        self.gateway._reasoning.resolve.assert_not_awaited()
+        self.assertEqual(result, {"window": "w0", "visibility": "prefer", "distinction": "unclear"})
+        self.assertEqual(set(self.gateway._reasoning.resolve.await_args.args[1]), {"visibility"})
         self.gateway._decision.ask.side_effect = Abstained({"window": "w1"})
         self.gateway._reasoning.resolve.return_value = {
             "visibility": "present",

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 from pydantic import ValidationError
 
 from doppio.core.agent import execute, verify
-from doppio.core.scope import asks_for_instructions, needs_planning
+from doppio.core.scope import asks_for_guidance, asks_for_instructions, needs_planning
 from doppio.core.selection import select
 from doppio.core.workflows.context import Work
 from doppio.core.workflows.direct_edits import (
@@ -67,6 +67,49 @@ class LiteralEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("一朵云", literals("在描述里输入一朵云，其他留空。"))
         for s in ['Enter "abc\ndef"', "Type abc\u2028def", "Type " + "x" * 501, "insert " * 18]:
             self.assertFalse(literals(s))
+
+    def test_annotation_scope_does_not_treat_labels_or_dictated_text_as_instructions(self):
+        for instruction in (
+            'Type "circle the green button" here.',
+            "在标题里填写“用箭头标出提交按钮”。",
+            "Click the Circle button.",
+            "Highlight the third paragraph.",
+            "Select the text “point to the icon”.",
+        ):
+            with self.subTest(instruction):
+                self.assertFalse(asks_for_guidance(instruction))
+        for instruction in (
+            'Bring it forward and circle the "Export" icon.',
+            "Could you highlight the Save button?",
+            "Point to the next control.",
+            "请在这个窗口圈出保存按钮",
+            "用圆圈标出“分享”的位置。",
+        ):
+            with self.subTest(instruction):
+                self.assertTrue(asks_for_guidance(instruction))
+                self.assertTrue(needs_planning(instruction))
+
+    def test_dictation_separates_literal_from_a_following_constraint(self):
+        for phrase in ("请在标题栏填写雾中花。", "标题栏写雾中花。", "在描述里写雾中花。"):
+            self.assertIn("雾中花", literals(phrase))
+        for phrase in ("正文写渡口见。其他留空。", "请在说明框内输入渡口见。不要提交。"):
+            choices = literals(phrase)
+            self.assertIn("渡口见。", choices)
+            self.assertTrue(all(part in phrase for part in choices))
+        self.assertFalse(literals("描写一段风景"))
+        self.assertFalse(literals("请撰写一份新的说明"))
+        self.assertEqual(literals("写入一个字"), ("一个字",))
+
+    async def test_sentence_with_trailing_instruction_still_needs_literal_and_target_votes(self):
+        state = self.state | {"current_request": "请在描述里写蓝色。其他位置留空。"}
+        self.assertIsNone(await direct_edit(self.work, state))
+        choices = self.work.models.choose_edit.await_args.args[1]["literal"]["criteria"]
+        key = next(k for k, v in choices.items() if v == "蓝色。")
+        self.work.models.choose_edit.return_value = self.add | {"literal": key}
+        proposal = await direct_edit(self.work, state)
+        self.assertEqual(proposal.alternatives[0].text, "蓝色。")
+        self.assertIsNone(proposal._routine)
+        self.work.desktop.dispatch.assert_not_called()
 
     def test_dictation_pause_preserves_the_complete_literal(self):
         for pause in ("，", ", "):
@@ -132,6 +175,21 @@ class LiteralEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(needs_planning('Type "How do I get there?" in Description.'))
         self.assertTrue(needs_planning("Could you type a word?"))
         self.assertFalse(asks_for_instructions("Could you type a word?"))
+
+    async def test_mixed_annotation_plan_is_rejected_before_selection(self):
+        self.work.models.reason.return_value = Plan.model_validate(
+            {
+                "alternatives": [
+                    {"op": "overlay", "marks": [{"id": "cue", "shape": "ring", "x": 0.5, "y": 0.6}]},
+                    {"op": "click", "x": 0.5, "y": 0.6},
+                ]
+            }
+        )
+        with self.assertRaises(Rejected):
+            await execute(self.work, "Point to the description field", "speech", "command")
+        self.work.models.reason.assert_awaited_once()
+        self.work.models.select.assert_not_awaited()
+        self.work.desktop.dispatch.assert_not_called()
 
     def propose_mark(self, status, fallback):
         mark = Mark(id="field", shape="ring", x=0.4, y=0.6)
@@ -213,7 +271,7 @@ class LiteralEditTests(unittest.IsolatedAsyncioTestCase):
         self.work.state.insertion = replace(self.work.state.insertion, expires=time.monotonic() - 1)
         self.assertIsNone(revision_for(self.work, self.frame))
 
-    async def test_replace_and_remove_always_require_local_review_and_current_proof(self):
+    async def test_replace_and_remove_use_explicit_request_and_current_proof(self):
         remember_insertion(self.work, self.frame, self.action, PROOF)
         state = self.state | {
             "revisable": revision_for(self.work, self.frame),
@@ -231,7 +289,7 @@ class LiteralEditTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 action, Revise(op="revise", id=FIELD["id"], before=self.action.text, after=value)
             )
-            self.assertIsNone(plan._routine)
+            self.assertIs(plan._routine, action)
             verify(action, {"revise"}, self.work, self.frame)
             with self.assertRaises(ValidationError):
                 Plan(alternatives=[action], more=True)

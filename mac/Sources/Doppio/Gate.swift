@@ -8,14 +8,32 @@ struct InputReceipt {
   let info: String
   let postedAtNS: UInt64?
   var focusVerified = false
+  var nextInput: FieldContinuation.Next?
+  var refusal: (reason: InputReason, delivery: InputDelivery)?
+  var completedFields = 0
+
+  static func refused(
+    _ id: String, _ reason: InputReason, _ delivery: InputDelivery = .none, completedFields: Int = 0
+  )
+    -> Self
+  {
+    Self(
+      id: id, result: "Input refused", info: "", postedAtNS: nil, refusal: (reason, delivery),
+      completedFields: completedFields)
+  }
 
   func message(epoch: Int) -> Message {
     var value: Message = [
       "event": "receipt", "epoch": epoch, "id": id, "result": result, "info": info,
     ]
-    if result == "ok", let postedAtNS {
+    if let refusal {
+      value["reason"] = refusal.reason.rawValue
+      value["delivery"] = refusal.delivery.rawValue
+      if completedFields > 0 { value["completed_fields"] = completedFields }
+    } else if result == "ok", let postedAtNS {
       value["posted_at_ns"] = postedAtNS
       if focusVerified { value["focus_verified"] = true }
+      if let nextInput { value["next_input"] = nextInput.rawValue }
     }
     return value
   }
@@ -23,21 +41,73 @@ struct InputReceipt {
 
 struct Review: Identifiable {
   let id: String
+  // Local identity is never accepted from the bridge, even if a wire id is reused.
+  let token = UUID()
   let action: Message
   let frame: Snapshot
   let expires: TimeInterval
   let preview: String
   let binding: String
+  var approval: ActionApproval? = nil
   var movie: MovieBinding? = nil
   var timeline: PremiereWorkspace? = nil
-  var routine = false
+  enum Validation { case pending, scoped, bound }
+  var validation: Validation = .pending
+  var resolvedTarget = false
   var revision: FieldRevision.Proof? = nil
+  var exact: ExactText? = nil
+  var documentFocus: String? = nil
+  var documentTurn: Int? = nil
   var link: BrowserLink? = nil
   var canvas: BrowserCanvas? = nil
   var choice: BrowserChoice? = nil
   var doubleClick: DoubleClick? = nil
+  var itemOpen: ItemOpen? = nil
   var textGesture: BrowserText? = nil
+  var webPressPoint: CGPoint? = nil
+  var typingEditor: FocusedEditor? = nil
+  var fieldTurn: Int?
+  var continuation: FieldContinuation?
   var op: String { action["op"] as? String ?? "" }
+
+  var sceneSensitive: Bool {
+    !["video", "scan", "round", "clock", "open", "search", "track", "play", "send", "compose"]
+      .contains(op)
+  }
+
+  /// Only the pixels may settle. Losing authority, the window or the foreground
+  /// at any poll invalidates this answer immediately, even if focus returns.
+  @MainActor func revalidate(
+    current: () -> Snapshot?, now: () -> TimeInterval, check: () throws -> Void,
+    timeout: Duration = .milliseconds(750)
+  ) async throws {
+    try await ReviewedScene.wait(
+      for: frame, compareImage: sceneSensitive, current: current,
+      timeout: timeout
+    ) {
+      guard now() < expires else { throw Failure("Review expired") }
+      try check()
+    }
+  }
+}
+
+enum ReviewedScene {
+  @MainActor static func wait(
+    for frame: Snapshot, compareImage: Bool, current: () -> Snapshot?, timeout: Duration,
+    check: () throws -> Void
+  ) async throws {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while true {
+      try Task.checkCancellation()
+      try check()
+      guard let actual = current(), actual.surface == frame.surface, actual.seq >= frame.seq
+      else { throw Failure("Review window changed") }
+      guard frame.foreground, actual.foreground else { throw Failure("Review foreground changed") }
+      if !compareImage || actual.digest == frame.digest { return }
+      guard ContinuousClock.now < deadline else { throw Failure("Review image changed") }
+      try await Task.sleep(for: .milliseconds(16))
+    }
+  }
 }
 
 struct Lease {
@@ -72,14 +142,92 @@ struct Lease {
   private var pending: Review?
   private var lease: Lease?
   private var executing: Task<Void, Never>?
+  private var proposal: String?
+  private var delivery = InputDelivery.none
+  private var completedFields = 0
+  private var retired: (window: String, seq: Int)?
+  var uncover: ([CGPoint]) -> Void = { _ in }
+  var canRebind: Bool {
+    pending == nil && lease == nil && timer == nil && (executing == nil || proposal != nil)
+  }
+
+  func rebind(from frame: Snapshot) {
+    let pendingID = proposal
+    let state = delivery
+    let count = completedFields
+    revoke()
+    retired = (frame.surface.identity, frame.seq)
+    if let pendingID { onReceipt(.refused(pendingID, .foreground, state, completedFields: count)) }
+  }
+
+  private func refuse(_ id: String, _ error: Error, on frame: Snapshot) {
+    let message = (error as? Failure)?.message ?? "Couldn’t verify the action."
+    if delivery == .none {
+      do { try checkAuthority(frame.surface) } catch let failure as Failure {
+        onReceipt(.refused(id, InputReason(failure.message) ?? .permission))
+        return
+      } catch {
+        onReceipt(.refused(id, .permission))
+        return
+      }
+      if now - frame.time >= 12 {
+        onReceipt(.refused(id, .expired))
+        return
+      }
+    }
+    if completedFields > 0 {
+      onReceipt(.refused(id, .interrupted, .started, completedFields: completedFields))
+    } else if let reason = InputReason(message) {
+      onReceipt(.refused(id, reason, delivery))
+    } else {
+      receipt(id, message, "")
+    }
+  }
   private var timer: Timer?
   private var generation = 0
   private var clockBusy = false
   private var submittedViews = Set<Data>()
+  private var selectionProof: ExactText?
+  private var fieldContinuation: FieldContinuation?
+  private var followUp: ExactText.FollowUp?
+  private var observedTimeline: (workspace: PremiereWorkspace, frame: Snapshot)?
+
+  func recordTimeline(_ workspace: PremiereWorkspace?, frame: Snapshot) {
+    // A later empty or incomplete scan supersedes a workspace even if
+    // the pixels have not changed since the previous observation.
+    observedTimeline = nil
+    guard let workspace, frame.foreground, frame.surface == workspace.surface else { return }
+    observedTimeline = (workspace, frame)
+  }
+
+  func timeline(for frame: Snapshot) -> PremiereWorkspace? {
+    guard let observedTimeline, frame.foreground,
+      observedTimeline.frame.surface == frame.surface, observedTimeline.frame.digest == frame.digest
+    else { return nil }
+    return observedTimeline.workspace
+  }
+  var readback: ExactText.Readback?
+  var committedRequest: () -> String = { "" }
   private var insertionOwnership = FieldRevision.Ownership()
   private let adapters = Adapters()
   var onReview: (Review?) -> Void = { _ in }
   var onReceipt: (InputReceipt) -> Void = { _ in }
+  private var pendingLink: (target: BrowserLink.Identity, digest: Data, time: TimeInterval)?
+
+  /// Observe a real document transition on the normal scan path. Never wait
+  /// for an extra frame, poll the browser, or authorize input with this result.
+  func linkArrivalStart(at page: URL?, frame: Snapshot) -> TimeInterval? {
+    guard let expected = pendingLink else { return nil }
+    if now - expected.time > 8 {
+      pendingLink = nil
+      return nil
+    }
+    guard frame.time > expected.time, frame.digest != expected.digest,
+      frame.foreground, expected.target.arrived(at: page, on: frame.surface)
+    else { return nil }
+    pendingLink = nil
+    return expected.time
+  }
   var fail: (String) -> Void = { _ in }
   var permitted: () -> Bool = { false }
   var assisted: () -> Bool = { false }
@@ -94,9 +242,20 @@ struct Lease {
   }
 
   func revoke(keepLease: Bool = false) {
+    fieldContinuation = nil
+    pendingLink = nil
+    selectionProof = nil
+    if !keepLease {
+      observedTimeline = nil
+      readback = nil
+    }
     generation += 1
     executing?.cancel()
     executing = nil
+    proposal = nil
+    retired = nil
+    completedFields = 0
+    delivery = .none
     pending = nil
     onReview(nil)
     timer?.invalidate()
@@ -106,12 +265,32 @@ struct Lease {
   }
 
   func forgetInsertion() {
+    followUp = nil
     insertionOwnership.remember(nil)
   }
 
   /// Idle keyboard or pointer changes can invalidate the last edit without
   /// interrupting a running task. Never regain ownership after a focus loss.
   func observeFocus(_ frame: Snapshot) {
+    if let proof = fieldContinuation,
+      !frame.foreground || frame.surface != proof.binding.target || now >= proof.binding.expires
+        || !FieldWriter.ownsFocus(proof.field.element, target: frame.surface)
+        || RoutineInput.insertionPoint(proof.field.element) != proof.field.caret
+    {
+      fieldContinuation = nil
+    }
+    if let proof = followUp?.selection,
+      !frame.foreground || frame.surface != proof.editor.surface || now >= proof.expires
+        || proof.editor.selection != proof.span.range || !proof.editor.focused
+    {
+      followUp = nil
+    }
+    if let proof = selectionProof,
+      !frame.foreground || frame.surface != proof.editor.surface || now >= proof.expires
+        || proof.editor.selection != proof.span.range || !proof.editor.focused
+    {
+      selectionProof = nil
+    }
     insertionOwnership.observe(frame, now: now) { prior in
       !IsSecureEventInputEnabled()
         && FieldWriter.ownsFocus(prior.field.element, target: prior.surface)
@@ -119,18 +298,48 @@ struct Lease {
     }
   }
 
+  private func checkAuthority(_ s: Surface) throws {
+    guard permitted() else { throw Failure("Review authority changed") }
+    guard !IsSecureEventInputEnabled() else { throw Failure("Review protected input") }
+    guard s.isDesktop ? AXIsProcessTrusted() : DesktopAccess.canControl(s.app),
+      CGPreflightScreenCaptureAccess()
+    else { throw Failure("Review permission changed") }
+    guard capture.current?.surface == s else { throw Failure("Review window changed") }
+    guard capture.current?.foreground == true, Surface.front(allowDesktop: s.isDesktop) == s
+    else { throw Failure("Review foreground changed") }
+  }
+
   private func eligible(_ s: Surface) -> Bool {
-    guard permitted(), !IsSecureEventInputEnabled(), capture.current?.surface == s,
-      capture.current?.foreground == true
-    else {
-      return false
-    }
-    return AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
-      && Surface.front(allowDesktop: s.isDesktop) == s
+    (try? checkAuthority(s)) != nil
   }
 
   func propose(_ msg: Message) {
+    let previousField = fieldContinuation
+    fieldContinuation = nil
     guard let id = msg["id"] as? String else { return }
+    let continuation: FieldContinuation?
+    if msg["continue_from"] != nil {
+      guard let previousField, let seq = msg["seq"] as? Int,
+        let frame = capture.snapshots[seq], frame.foreground, !frame.surface.isDesktop,
+        previousField.binding.accepts(msg, on: frame.surface, now: now)
+      else {
+        onReceipt(.refused(id, .target))
+        return
+      }
+      continuation = previousField
+    } else {
+      continuation = nil
+    }
+    let remembered = followUp
+    followUp = nil
+    if let retired, let seq = msg["seq"] as? Int, seq <= retired.seq,
+      msg["window"] as? String == retired.window
+    {
+      onReceipt(.refused(id, .foreground))
+      return
+    }
+    let selected = selectionProof
+    selectionProof = nil
     let prior = insertionOwnership.consume()
     if let seq = msg["seq"] as? Int, let snap = capture.snapshots[seq] {
       if snap.surface.isDesktop {
@@ -147,13 +356,24 @@ struct Lease {
     }
     guard pending == nil, executing == nil, let data = msg["action"] as? Message,
       let op = data["op"] as? String, let seq = msg["seq"] as? Int,
-      let frame = capture.snapshots[seq], msg["window"] as? String == frame.surface.identity,
-      eligible(frame.surface), now - frame.time <= 12
+      let frame = capture.snapshots[seq], msg["window"] as? String == frame.surface.identity
     else {
       receipt(id, "Stale target or permission lost", "")
       return
     }
-    if op == "scroll", capture.current?.digest == frame.digest,
+    delivery = .none
+    completedFields = 0
+    guard eligible(frame.surface), now - frame.time <= 12 else {
+      refuse(id, Failure("Window changed"), on: frame)
+      return
+    }
+    if ["click", "scroll", "drag"].contains(op), let point = frame.surface.point(data) {
+      let end = (data["end"] as? Message).flatMap(frame.surface.point)
+      uncover([point, end ?? point])
+    }
+    let documentFocus = msg["document_focus"] as? String
+    if op == "scroll", documentFocus == nil, !InputEvidence.held,
+      capture.current?.digest == frame.digest,
       let count = data["lines"] as? Int, (-12...12).contains(count), count != 0,
       automaticScroll()
         || (msg["routine"] as? Bool == true
@@ -229,6 +449,13 @@ struct Lease {
         {
           posted = try Input.key(d, [], frame.surface)
         } else if op == "hit" {
+          guard let point = frame.surface.point(data),
+            ActionApproval.protectedLabel(ActionApproval.labels(on: frame.surface, at: point))
+              == nil
+          else {
+            lease = nil
+            throw Failure("Unverified target")
+          }
           posted = try Input.pointer(data, frame.surface)
         } else {
           throw Failure("Invalid control")
@@ -239,24 +466,47 @@ struct Lease {
     }
     lease = nil
     let ticket = generation
+    proposal = id
     executing = Task {
-      defer { if ticket == generation { executing = nil } }
+      defer {
+        if ticket == generation {
+          executing = nil
+          proposal = nil
+        }
+      }
       do {
+        if let documentFocus, let turn = msg["turn"] as? Int {
+          let request = try await documentReview(
+            msg, id: id, frame: frame, action: data, op: op, focus: documentFocus,
+            turn: turn, selected: selected, remembered: remembered)
+          guard generation == ticket, eligible(frame.surface), now < request.expires
+          else { throw Failure("Window changed") }
+          try await performAndReport(request, ticket)
+          return
+        }
         let bound: String
+        var resolvedTarget = continuation != nil
+        var standardButton = false
         var movie: MovieBinding?
         var revision: FieldRevision.Proof?
+        var exact: ExactText?
         var link: BrowserLink?
         var controlPoint: CGPoint?
         var webControl: Control?
-        var reviewReason: BrowserChoice.ReviewReason?
+        var labels: [String] = []
+        var timeline: PremiereWorkspace?
+        if EditorShortcut.supports(data, in: frame.surface.app) {
+          timeline = self.timeline(for: frame)
+        }
         if op == "canvas_text" {
-          guard msg["routine"] as? Bool == true, ticket == generation, eligible(frame.surface),
+          guard msg["routine"] as? Bool == true, !committedRequest().isEmpty, ticket == generation,
+            eligible(frame.surface),
             frame.foreground, frame.surface.app == Chrome.bundle,
             capture.current?.digest == frame.digest
           else { throw Failure("Canvas text target unavailable") }
           let request = Review(
             id: id, action: data, frame: frame, expires: min(now + 4, frame.time + 12),
-            preview: "", binding: "", routine: true)
+            preview: "", binding: "", validation: .scoped)
           try await performAndReport(request, ticket)
           return
         } else if op == "send_visible" {
@@ -279,6 +529,23 @@ struct Lease {
         } else if ["send", "compose"].contains(op) {
           guard assisted() else { throw Failure("Assisted mode required") }
           bound = try await adapters.preview(frame.surface)
+        } else if op == "select_text" || op == "style_text" {
+          try await awaitFieldReview(frame, ticket: ticket, expires: frame.time + 12)
+          if op == "select_text" {
+            exact = try await ExactText.bind(
+              data, request: committedRequest(), on: frame.surface,
+              image: capture.foregroundImage(frame.surface),
+              readback: readback?.resolve(window: frame.surface.identity, now: now))
+            try await awaitFieldReview(frame, ticket: ticket, expires: frame.time + 12)
+            bound = data["text"] as? String ?? ""
+          } else {
+            guard let selected, now < selected.expires else {
+              throw Failure("Exact text unavailable")
+            }
+            exact = try await selected.style(data, on: frame.surface)
+            try await awaitFieldReview(frame, ticket: ticket, expires: frame.time + 12)
+            bound = "Verified selection"
+          }
         } else if op == "revise" {
           let request = try FieldRevision(data)
           let editor = try await request.resolve(prior, target: frame.surface)
@@ -289,11 +556,30 @@ struct Lease {
           revision = editor.proof
           bound = editor.proof.field.title
         } else if op == "fill" || op == "insert" {
-          let fields = try await FieldWriter.resolve(FieldWriter.parse(data), in: frame.surface)
+          let fields = try await FieldWriter.resolve(
+            FieldWriter.parse(data), in: frame.surface, points: frame.fieldPoints, uncover: uncover)
+          resolvedTarget =
+            fields.count == 1
+            && (fields[0].role == "AXEmptyField"
+              || frame.caret != nil
+                && FieldWriter.Caret.read(fields[0], on: frame.surface) == frame.caret)
           bound = fields.map(\.title).joined(separator: " · ")
         } else if op == "press", let key = data["id"] as? String {
           let control = try await Accessibility.resolve(key, on: frame.surface)
+          uncover([control.point])
+          resolvedTarget =
+            frame.surface.app != Chrome.bundle && control.role == "AXButton"
+            && control.dialog == nil && control.enabled != false
+          if control.windowAction != nil {
+            standardButton = RoutineInput.allowsWindowButton(
+              data, control: control, on: frame.surface
+            ) {
+              Accessibility.ownsWindowButton(control, on: frame.surface, attribute: $0)
+            }
+            guard standardButton else { throw Failure("View changed before dispatch") }
+          }
           bound = control.title
+          labels = [bound] + Accessibility.labels(control.element)
           if frame.surface.app == Chrome.bundle, BrowserLink.isLink(control.role) {
             let anchor = try await BrowserLink.resolve(data, control: control, on: frame.surface)
             link = anchor
@@ -313,35 +599,75 @@ struct Lease {
           bound = ""
         }
         guard ticket == generation, eligible(frame.surface) else { throw Failure("Window changed") }
-        if op != "revise", msg["routine"] as? Bool == true {
+        // Bind text before deciding who can authorize it. A spoken answer cannot
+        // supply a missing editor, range or glyph. Reviewed item opens stay distinct.
+        if ["click", "drag"].contains(op), let point = frame.surface.point(data) {
+          labels = ActionApproval.labels(on: frame.surface, at: point)
+          if let end = data["end"] as? Message, let point = frame.surface.point(end) {
+            labels += ActionApproval.labels(on: frame.surface, at: point)
+          }
+        } else if op == "key", ["enter", "space"].contains(data["key"] as? String ?? "") {
+          labels = ActionApproval.labels(on: frame.surface, at: nil)
+        }
+        let approval = try ActionApproval.resolve(
+          msg, op: op, labels: labels,
+          requested: !committedRequest().isEmpty)
+        let routine = approval == nil
+        if continuation != nil && !routine { throw Failure("View changed") }
+        var doubleClick: DoubleClick?
+        var itemOpen: ItemOpen?
+        if op == "click", data["button"] as? String == "double" {
+          if let hit = try? DoubleClick.resolve(data, on: frame.surface),
+            RoutineInput.allows(data, app: frame.surface.app, target: hit.target)
+          {
+            doubleClick = hit
+          } else if let item = ItemOpen.resolve(data, on: frame.surface) {
+            itemOpen = item
+          } else {
+            throw Failure("Text target unavailable before input")
+          }
+        }
+        let textGesture = BrowserText.resolve(data, on: frame.surface)
+        if op == "drag", frame.surface.app == Chrome.bundle, textGesture == nil,
+          let point = frame.surface.point(data),
+          RoutineInput.inspect(frame.surface, at: point)?.editable == true
+            || Chrome.webTarget(point, on: frame.surface).map({ Chrome.isMailbox($0.page) }) == true
+        {
+          throw Failure("Text target unavailable before input")
+        }
+        if BrowserText.requiresSelection(data, on: frame.surface), textGesture == nil {
+          throw Failure("Text target unavailable before input")
+        }
+        if op != "revise", routine, itemOpen == nil {
           var item: RoutineInput.Target?
+          var typingEditor: FocusedEditor?
           var canvas: BrowserCanvas?
           var choice: BrowserChoice?
-          var doubleClick: DoubleClick?
-          var textGesture: BrowserText?
           if let control = webControl,
             control.role == "AXButton" || control.role == "AXRadioButton"
           {
             do { choice = try BrowserChoice.named(control, on: frame.surface) } catch let reason
               as BrowserChoice.ReviewReason
-            { reviewReason = reason }
-          } else if op == "press", let controlPoint {
+            {
+              guard reason != .document else { throw Failure("View changed before dispatch") }
+              // Continue through the stricter full-frame binding below.
+            }
+          } else if op == "press", !standardButton, let controlPoint {
             item = RoutineInput.inspect(frame.surface, at: controlPoint)
-          } else if op == "click", data["button"] as? String == "double" {
-            // Resolve once as a text selection. Do not fall through to a raw
-            // pointer or ask the user to bless an unidentified coordinate.
-            let hit = try DoubleClick.resolve(data, on: frame.surface)
-            guard RoutineInput.allows(data, app: frame.surface.app, target: hit.target)
-            else { throw Failure("No selectable text at the double-click point") }
-            doubleClick = hit
-          } else if op == "type" || op == "click" {
+          } else if op == "type" || (op == "click" && doubleClick == nil) {
             item = RoutineInput.inspect(frame.surface, at: frame.surface.point(data))
+            if op == "type", item == nil, frame.surface.app != Chrome.bundle,
+              let editor = try? await FocusedEditor.bind(frame.surface), editor.acceptsInsertion
+            {
+              typingEditor = editor
+              item = RoutineInput.Target(
+                role: "AXTextArea", label: "", editable: true, emptySelection: true)
+            }
           }
           if frame.surface.app == Chrome.bundle {
             if webControl != nil, item?.ordinaryWebControl == true {
               throw Failure("View changed before dispatch")
             }
-            textGesture = BrowserText.resolve(data, on: frame.surface)
             if textGesture == nil
               && (op == "drag" || (op == "key" && !RoutineInput.allows(data, app: Chrome.bundle)))
             {
@@ -363,29 +689,39 @@ struct Lease {
           {
             throw Failure("Link changed before dispatch")
           }
-          if op == "fill" || op == "insert" || canvas != nil || choice != nil || textGesture != nil
+          if standardButton || exact != nil || op == "fill" || op == "insert" || canvas != nil
+            || choice != nil
+            || textGesture != nil
             || doubleClick != nil
             || EditorShortcut.supports(data, in: frame.surface.app)
             || RoutineInput.allows(data, app: frame.surface.app, target: item)
           {
-            if op == "fill" || op == "insert" || textGesture != nil || doubleClick != nil {
+            if !resolvedTarget
+              && (op == "fill" || op == "insert" || textGesture != nil || doubleClick != nil)
+            {
               try await awaitFieldReview(frame, ticket: ticket, expires: frame.time + 12)
             }
             let semanticPress = op == "press" && (choice != nil || link != nil)
             guard ticket == generation, eligible(frame.surface), now - frame.time < 12,
               ["open", "search", "video", "scan"].contains(op)
-                || semanticPress || capture.current?.digest == frame.digest
+                || InputEvidence.accepts(
+                  frame, current: capture.current, resolved: semanticPress || resolvedTarget)
             else { throw Failure("View changed before dispatch") }
             let request = Review(
               id: id, action: data, frame: frame, expires: frame.time + 12,
-              preview: "", binding: bound, movie: movie, routine: true, link: link,
-              canvas: canvas, choice: choice, doubleClick: doubleClick, textGesture: textGesture)
+              preview: "", binding: bound, movie: movie, timeline: timeline, validation: .scoped,
+              resolvedTarget: resolvedTarget, exact: exact, link: link,
+              canvas: canvas, choice: choice, doubleClick: doubleClick, textGesture: textGesture,
+              webPressPoint: webControl?.point, typingEditor: typingEditor,
+              fieldTurn: msg["routine"] as? Bool == true
+                && (op != "click" || item?.role == "AXTextField") ? msg["turn"] as? Int : nil,
+              continuation: continuation)
             try await performAndReport(request, ticket)
             return
           }
         }
+        guard continuation == nil else { throw Failure("View changed") }
         guard ticket == generation, eligible(frame.surface) else { throw Failure("Window changed") }
-        var timeline: PremiereWorkspace?
         if EditorShortcut.ripple(data, in: frame.surface.app) {
           let context = try PremiereWorkspace.inspect(
             frame.surface, image: capture.foregroundImage(frame.surface))
@@ -394,28 +730,114 @@ struct Lease {
           else { throw Failure("Select the linked timeline segment first.") }
           timeline = context
         }
-        var detail = Confirmation.details(data, target: frame.surface, binding: bound)
-        if let reviewReason { detail = reviewReason.rawValue + "\n" + detail }
+        if ["click", "drag", "scroll"].contains(op) {
+          guard let start = frame.surface.point(data), Input.hitTest(start, frame.surface)
+          else { throw Failure("Control obscured") }
+          guard capture.current?.digest == frame.digest else {
+            throw Failure("View changed before dispatch")
+          }
+          if op == "drag" {
+            guard let end = data["end"] as? Message, let point = frame.surface.point(end),
+              Input.hitTest(point, frame.surface)
+            else { throw Failure("Control obscured") }
+          }
+        }
+        if let exact, now >= exact.expires || !exact.editor.current(exact.span) {
+          throw Failure("Exact text unavailable")
+        }
+        guard ticket == generation, eligible(frame.surface), now - frame.time < 12 else {
+          throw Failure("View changed before dispatch")
+        }
+        if op == "type" {
+          guard let input = RoutineInput.inspect(frame.surface, at: nil),
+            input.editable, input.emptySelection
+          else { throw Failure("Text target unavailable before input") }
+        }
+        // Keep control labels local. A coordinate alone says little about the effect.
+        let title = bound.isEmpty ? String((labels.first ?? "").prefix(320)) : bound
+        let detail =
+          approval == nil ? "" : Confirmation.details(data, target: frame.surface, binding: title)
         let review = Review(
-          id: id, action: data, frame: frame, expires: now + 30,
-          preview: detail, binding: bound, movie: movie, timeline: timeline,
-          revision: revision, link: link)
+          id: id, action: data, frame: frame, expires: approval == nil ? frame.time + 12 : now + 30,
+          preview: detail, binding: bound, approval: approval, movie: movie, timeline: timeline,
+          revision: revision, exact: exact, link: link, doubleClick: doubleClick,
+          itemOpen: itemOpen, textGesture: textGesture, webPressPoint: webControl?.point)
+        if approval == nil {
+          try await dispatchBound(review, ticket: ticket)
+          return
+        }
         pending = review
         onReview(review)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-          if self?.pending?.id == id { self?.resolve(id: id, approved: false) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+          [weak self = self, token = review.token] in
+          self?.resolve(token: token, approved: false)
         }
       } catch {
         if ticket == generation {
-          receipt(id, (error as? Failure)?.message ?? "Couldn’t verify the action.", "")
+          refuse(id, error, on: frame)
         }
       }
     }
   }
 
+  /// The focus token is generated by the host, outside the model's action.
+  /// It cannot authorize arbitrary coordinates, shortcuts, or selected-text replacement.
+  private func documentReview(
+    _ msg: Message, id: String, frame: Snapshot, action: Message, op: String, focus: String,
+    turn: Int, selected: ExactText?, remembered: ExactText.FollowUp?
+  ) async throws -> Review {
+    let target = frame.surface
+    let request = committedRequest()
+    guard try ActionApproval.resolve(msg, op: op, labels: [], requested: !request.isEmpty) == nil,
+      frame.foreground, FocusedEditor.nativeFocus(on: target) == focus
+    else { throw Failure("Text ownership changed") }
+    var review = Review(
+      id: id, action: action, frame: frame, expires: frame.time + 12, preview: "", binding: "",
+      validation: .scoped, resolvedTarget: true, documentFocus: focus, documentTurn: turn)
+    switch op {
+    case "select_text":
+      review.exact = try await ExactText.bind(
+        action, request: request, on: target, image: capture.foregroundImage(target),
+        readback: readback?.resolve(window: target.identity, now: now), uncover: uncover)
+    case "style_text":
+      if let selected {
+        review.exact = try await selected.style(action, on: target)
+      } else if let remembered {
+        review.exact = try await remembered.bind(
+          action, on: target, turn: turn, focus: focus, now: now, generation: generation)
+      } else {
+        throw Failure("Exact text unavailable")
+      }
+    case "type":
+      let editor = try await FocusedEditor.bind(target)
+      guard let literal = action["text"] as? String, action.count == 2, literal.count <= 220,
+        request.range(of: literal, options: .literal) != nil,
+        editor.identity == focus, editor.acceptsInsertion,
+        RoutineInput.allows(
+          action, app: target.app,
+          target: RoutineInput.Target(
+            role: "AXTextArea", label: "", editable: true, emptySelection: true))
+      else { throw Failure("Field focus interrupted") }
+      review.typingEditor = editor
+    case "key":
+      guard ["pageup", "pagedown"].contains(action["key"] as? String ?? ""),
+        RoutineInput.allows(action, app: target.app)
+      else { throw Failure("Unsupported key") }
+    case "scroll":
+      let editor = try await FocusedEditor.bind(target)
+      guard action.count == 4, action["x"] as? Double == 0.5, action["y"] as? Double == 0.5,
+        let lines = action["lines"] as? Int, (-12...12).contains(lines), lines != 0,
+        let point = target.point(action), editor.identity == focus, editor.ownsViewport(point)
+      else { throw Failure("Cannot scroll here") }
+      review.typingEditor = editor
+    default: throw Failure("Unsupported document operation")
+    }
+    return review
+  }
+
   /// Never pass a background proposal to global event posting or the review path.
   private func backgroundPress(_ msg: Message, id: String, frame: Snapshot) {
-    guard pending == nil, executing == nil, !takeover, permitted(),
+    guard pending == nil, executing == nil, !takeover, permitted(), !committedRequest().isEmpty,
       msg["window"] as? String == frame.surface.identity,
       msg["routine"] as? Bool == true, let data = msg["action"] as? Message,
       data.count == 2, data["op"] as? String == "press", let key = data["id"] as? String
@@ -424,63 +846,99 @@ struct Lease {
       return
     }
     let ticket = generation
+    proposal = id
+    delivery = .none
+    completedFields = 0
     executing = Task {
-      defer { if generation == ticket { executing = nil } }
+      defer {
+        if generation == ticket {
+          executing = nil
+          proposal = nil
+        }
+      }
       do {
-        let posted = try await BackgroundControls.press(id: key, on: frame.surface) {
+        let posted = try await BackgroundControls.press(
+          id: key, on: frame.surface,
+          starting: {
+            self.delivery = .unknown
+          }
+        ) {
           self.generation == ticket && self.permitted() && self.now - frame.time <= 12
             && self.capture.current?.surface == frame.surface
             && self.capture.current?.foreground == false
-            && self.capture.current?.digest == frame.digest
         }
         if generation == ticket {
           receipt(id, "ok", "Background button invoked. Check the result.", posted)
         }
       } catch {
-        if generation == ticket { receipt(id, "Control activation unconfirmed", "") }
+        if generation == ticket {
+          if delivery != .none {
+            onReceipt(.refused(id, .interrupted, .unknown))
+          } else if !permitted() || IsSecureEventInputEnabled() || !DesktopAccess.current().complete
+          {
+            onReceipt(.refused(id, .permission))
+          } else {
+            onReceipt(.refused(id, now - frame.time >= 12 ? .expired : .background))
+          }
+        }
       }
     }
   }
 
-  func confirm(id: String, answer: String) {
-    guard let r = pending, r.id == id,
-      Confirmation(r.action, chinese: false, app: r.frame.surface.app).answer(answer) == .proceed
+  func confirm(token: UUID, answer: String) {
+    guard let r = pending, r.token == token, let approval = r.approval,
+      Confirmation(approval, chinese: false).answer(answer) == .proceed
     else { return }
-    resolve(id: id, approved: true)
+    resolve(token: token, approved: true)
   }
 
-  private func resolve(id: String, approved: Bool) {
-    guard let r = pending, r.id == id else { return }
+  private func resolve(token: UUID, approved: Bool) {
+    guard let r = pending, r.token == token else { return }
     pending = nil
     onReview(nil)
-    let sceneSensitive = ![
-      "video", "scan", "round", "clock", "open", "search", "track", "play", "send", "compose",
-    ].contains(r.op)
-    let editor = ["revise", "fill", "insert"].contains(r.op)
-    guard approved, now < r.expires, eligible(r.frame.surface),
-      !sceneSensitive || editor || capture.current?.digest == r.frame.digest
-    else {
-      receipt(r.id, approved ? "Target changed or expired" : "Declined or expired", "")
+    guard approved else {
+      receipt(r.id, "Review expired", "")
       return
     }
     let ticket = generation
+    // Catch an already invalid foreground synchronously. A task hop must
+    // never revive an answer submitted against a different window.
+    do { try checkAuthority(r.frame.surface) } catch let failure as Failure {
+      receipt(r.id, failure.message, "")
+      return
+    } catch {
+      receipt(r.id, "Review authority changed", "")
+      return
+    }
     executing = Task {
       defer { if generation == ticket { executing = nil } }
       guard generation == ticket else { return }
       do {
-        if editor {
-          try await awaitFieldReview(r.frame, ticket: ticket, expires: r.expires)
-        }
-        guard generation == ticket, eligible(r.frame.surface), now < r.expires,
-          !sceneSensitive || capture.current?.digest == r.frame.digest
-        else { throw Failure("View changed before dispatch") }
-        try await performAndReport(r, ticket)
+        try await dispatchBound(r, ticket: ticket)
       } catch {
         if generation == ticket {
           receipt(r.id, (error as? Failure)?.message ?? "Operation interrupted", "")
         }
       }
     }
+  }
+
+  private func dispatchBound(_ r: Review, ticket: Int) async throws {
+    try await r.revalidate(current: { self.capture.current }, now: { self.now }) {
+      guard self.generation == ticket, !self.committedRequest().isEmpty else {
+        throw Failure("Review authority changed")
+      }
+      try self.checkAuthority(r.frame.surface)
+    }
+    try Task.checkCancellation()
+    guard generation == ticket else { return }
+    try checkAuthority(r.frame.surface)
+    guard now < r.expires else { throw Failure("Review expired") }
+    guard !r.sceneSensitive || capture.current?.digest == r.frame.digest
+    else { throw Failure("Review image changed") }
+    var validated = r
+    validated.validation = .bound
+    try await performAndReport(validated, ticket)
   }
 
   private func awaitFieldReview(_ frame: Snapshot, ticket: Int, expires: TimeInterval) async throws
@@ -492,11 +950,50 @@ struct Lease {
 
   private func performAndReport(_ r: Review, _ ticket: Int) async throws {
     let target = r.frame.surface
+    if ["click", "scroll", "drag", "key", "press", "type", "fill", "insert"].contains(r.op) {
+      let limit = ContinuousClock.now.advanced(by: .milliseconds(160))
+      let settling = InputEvidence.held
+      while InputEvidence.held {
+        try Task.checkCancellation()
+        guard ContinuousClock.now < limit else { throw Failure("Input held") }
+        try await Task.sleep(for: .milliseconds(16))
+        try checkAuthority(target)
+        guard generation == ticket, now < r.expires else { throw Failure("Review expired") }
+      }
+      if settling && !r.resolvedTarget && !(r.op == "press" && (r.link != nil || r.choice != nil))
+        && capture.current?.digest != r.frame.digest
+      {
+        throw Failure("Review image changed")
+      }
+    }
+    // A receipt permits one fresh AX comparison. It never substitutes for the normal input gate.
+    if let proof = r.continuation {
+      guard let live = FieldContinuation.Field.focused(on: target),
+        proof.field.same(as: live), now < proof.binding.expires,
+        generation == ticket, eligible(target), now < r.expires
+      else { throw Failure("View changed") }
+    }
+    // Compound operations can fail after the first effect. A later generic
+    // view error is never sufficient evidence to repeat them.
+    if !["click", "scroll", "drag", "key", "press", "fill", "insert"].contains(r.op)
+      || r.canvas != nil || r.textGesture != nil
+    {
+      delivery = .unknown
+    }
+    if let item = r.itemOpen {
+      let posted = try BrowserButton.openItem(item, on: target) {
+        r.validation == .bound && self.generation == ticket && self.now < r.expires
+          && self.eligible(target) && self.capture.current?.digest == r.frame.digest
+      }
+      if generation == ticket { receipt(r.id, "ok", "Item double-click posted.", posted) }
+      return
+    }
     if let hit = r.doubleClick {
       let posted = try BrowserButton.selectWord(hit, on: target) {
         self.generation == ticket && self.now < r.expires && self.eligible(target)
           && self.capture.current?.digest == r.frame.digest
       }
+      delivery = .started
       let selected = await hit.selectionVisible(on: target) {
         self.generation == ticket && self.now < r.expires && self.eligible(target)
       }
@@ -533,7 +1030,7 @@ struct Lease {
       }
       return
     }
-    if r.op == "drag", target.app == Chrome.bundle, !r.routine, !r.preview.isEmpty,
+    if r.op == "drag", target.app == Chrome.bundle, r.validation == .bound,
       let gesture = BrowserCanvas.Gesture(r.action, on: target),
       let point = target.point(r.action), let hit = Chrome.webTarget(point, on: target),
       gesture.permits(hit.page)
@@ -560,15 +1057,18 @@ struct Lease {
       else { throw Failure("Link changed before dispatch") }
       let posted = try BrowserButton.click(link, on: target) {
         self.generation == ticket && self.now < r.expires && self.eligible(target)
-          && ((r.routine && r.op == "press") || self.capture.current?.digest == r.frame.digest)
+          && ((r.validation == .scoped && r.op == "press")
+            || self.capture.current?.digest == r.frame.digest)
       }
       if generation == ticket {
+        pendingLink = (link.identity, r.frame.digest, now)
         receipt(r.id, "ok", "Link clicked. Verify the resulting page.", posted)
       }
       return
     }
-    if r.op == "click", r.action["button"] as? String == "left", target.app == Chrome.bundle,
-      let point = target.point(r.action), let field = BrowserFields.at(point, on: target)
+    if r.op == "click", r.action["button"] as? String == "left",
+      target.app == Chrome.bundle || r.fieldTurn != nil,
+      let point = target.point(r.action), let field = FieldWriter.clickTarget(at: point, on: target)
     {
       var sent = false
       let posted = try await FieldWriter.focus(field, target: target) {
@@ -576,23 +1076,80 @@ struct Lease {
           && (sent || self.capture.current?.digest == r.frame.digest)
       } didPost: {
         sent = true
+        self.delivery = .started
       }
       guard generation == ticket, eligible(target), let posted else {
         throw Failure("Field focus interrupted")
       }
+      if r.fieldTurn != nil, let focused = FieldContinuation.Field.focused(on: target),
+        CFEqual(field.element, focused.element)
+      {
+        rememberField(focused, next: .type, after: r)
+      }
       onReceipt(
         InputReceipt(
           id: r.id, result: "ok", info: "Text field focused. No text entered.",
-          postedAtNS: posted, focusVerified: true))
+          postedAtNS: posted, focusVerified: true, nextInput: fieldContinuation?.binding.next))
       return
     }
+    guard !(r.op == "click" && r.action["button"] as? String == "double"),
+      !BrowserText.requiresSelection(r.action, on: target)
+    else { throw Failure("Text target unavailable before input") }
+    var origin = r.continuation?.field
+    if origin == nil, r.fieldTurn != nil,
+      FieldContinuation.Next.tab.accepts(r.action) || FieldContinuation.Next.type.accepts(r.action)
+    {
+      origin = FieldContinuation.Field.focused(on: target)
+    }
     let (info, posted) = try await perform(r, ticket)
-    if generation == ticket { receipt(r.id, "ok", info, posted) }
+    guard generation == ticket else { return }
+    var focused = false
+    if posted != nil, r.fieldTurn != nil,
+      let (field, next) = try await FieldContinuation.confirm(
+        r.action, on: target, origin: origin,
+        valid: { self.generation == ticket && self.eligible(target) && self.now < r.expires }),
+      generation == ticket
+    {
+      focused = r.op == "click"
+      rememberField(field, next: next, after: r)
+    }
+    guard generation == ticket else { return }
+    onReceipt(
+      InputReceipt(
+        id: r.id, result: "ok", info: info, postedAtNS: posted,
+        focusVerified: focused, nextInput: fieldContinuation?.binding.next))
+  }
+
+  private func rememberField(
+    _ field: FieldContinuation.Field, next: FieldContinuation.Next,
+    after r: Review
+  ) {
+    guard let turn = r.fieldTurn else { return }
+    fieldContinuation = .init(
+      binding: .init(
+        receipt: r.id, turn: turn, target: r.frame.surface,
+        expires: min(r.expires, now + 2), next: next), field: field)
   }
 
   private func perform(_ r: Review, _ ticket: Int) async throws -> (String, UInt64?) {
     let data = r.action
     let target = r.frame.surface
+    if let focus = r.documentFocus {
+      guard generation == ticket, eligible(target), now < r.expires, !InputEvidence.held,
+        FocusedEditor.nativeFocus(on: target) == focus,
+        r.exact.map({ $0.editor.identity == focus }) ?? true
+      else { throw Failure("Text ownership changed") }
+      if r.op == "scroll" {
+        guard let point = target.point(data), r.typingEditor?.ownsViewport(point) == true
+        else { throw Failure("Cannot scroll here") }
+        return ("scroll dispatched", try Input.pointer(data, target))
+      }
+      if r.op == "type", let editor = r.typingEditor, let literal = data["text"] as? String {
+        return try await editor.insertLiteral(literal) {
+          self.generation == ticket && self.eligible(target) && self.now < r.expires
+        }
+      }
+    }
     if target.isDesktop {
       guard generation == ticket, now < r.expires, Adapters.allowsDesktopLaunch(data),
         eligible(target)
@@ -600,8 +1157,25 @@ struct Lease {
     }
     let posted: UInt64
     switch r.op {
+    case "select_text", "style_text":
+      guard let exact = r.exact, exact.styling == (r.op == "style_text"),
+        exact.editor.surface == target, generation == ticket, eligible(target),
+        now < r.expires, r.documentFocus != nil || capture.current?.digest == r.frame.digest
+      else { throw Failure("Exact text unavailable") }
+      let result = try await exact.perform {
+        self.generation == ticket && self.now < r.expires && self.eligible(target)
+      }
+      if !exact.styling, exact.intended != nil, generation == ticket, eligible(target) {
+        selectionProof = exact
+      } else if !exact.styling, let focus = r.documentFocus, let turn = r.documentTurn,
+        generation == ticket, eligible(target)
+      {
+        followUp = ExactText.FollowUp(
+          selection: exact, turn: turn, focus: focus, generation: generation)
+      }
+      return result
     case "canvas_text":
-      guard r.routine, r.frame.foreground, let request = CanvasText(data, on: target)
+      guard r.validation == .scoped, r.frame.foreground, let request = CanvasText(data, on: target)
       else { throw Failure("Canvas text target unavailable") }
       let timestamp = try await BrowserCanvas.label(
         request, on: target, unchanged: { self.capture.current?.digest == r.frame.digest },
@@ -616,13 +1190,26 @@ struct Lease {
       posted = HostClock.nowNS
     case "fill", "insert":
       let entries = try FieldWriter.parse(data)
-      let fields = try await FieldWriter.resolve(entries, in: target)
-      try await awaitFieldReview(r.frame, ticket: ticket, expires: r.expires)
+      let fields = try await FieldWriter.resolve(
+        entries, in: target, points: r.frame.fieldPoints, uncover: uncover)
+      let named =
+        r.validation == .scoped && r.resolvedTarget && entries.count == 1
+        && (fields[0].role == "AXEmptyField"
+          || r.frame.caret != nil
+            && FieldWriter.Caret.read(fields[0], on: target) == r.frame.caret)
+      guard !r.resolvedTarget || named else { throw Failure("View changed") }
+      if !named { try await awaitFieldReview(r.frame, ticket: ticket, expires: r.expires) }
       guard generation == ticket, eligible(target), now < r.expires,
-        capture.current?.digest == r.frame.digest,
+        InputEvidence.accepts(r.frame, current: capture.current, resolved: named),
         fields.map(\.title).joined(separator: " · ") == r.binding
       else { throw Failure("View changed before dispatch") }
-      let insertion = try await FieldWriter.insert(entries, fields: fields, target: target) {
+      let insertion = try await FieldWriter.insert(
+        entries, fields: fields, target: target,
+        expectedCaret: named && r.op == "insert" ? r.frame.caret : nil,
+        starting: {
+          self.delivery = .started
+        }, completed: { count in self.completedFields = count }
+      ) {
         self.generation == ticket && self.eligible(target) && self.now < r.expires
       }
       guard generation == ticket, eligible(target), now < r.expires else {
@@ -631,9 +1218,9 @@ struct Lease {
       insertionOwnership.remember(insertion.proof)
       return (insertion.info, nil)
     case "revise":
-      guard !r.routine, !r.preview.isEmpty, let proof = r.revision,
+      guard r.validation == .bound, let proof = r.revision,
         proof.field.title == r.binding
-      else { throw Failure("Revision review required") }
+      else { throw Failure("Missing revision proof") }
       let change = try FieldRevision(data)
       let editor = try await change.resolve(proof, target: target)
       guard capture.current?.digest == r.frame.digest else {
@@ -646,9 +1233,12 @@ struct Lease {
       return ("Verified revised range. Nothing submitted.", nil)
     case "press":
       guard let id = data["id"] as? String else { throw Failure("No control ID") }
-      let item = try await Accessibility.resolve(id, on: target)
+      let item = try await Accessibility.resolve(id, on: target, webPoint: r.webPressPoint)
+      let named =
+        r.validation == .scoped && r.resolvedTarget && item.role == "AXButton"
+        && item.dialog == nil && target.app != Chrome.bundle
       guard generation == ticket, eligible(target), item.title == r.binding,
-        capture.current?.digest == r.frame.digest
+        InputEvidence.accepts(r.frame, current: capture.current, resolved: named)
       else { throw Failure("View changed") }
       guard !["AXEmptyField", "AXFocusedField", "AXInsertField"].contains(item.role),
         target.app != Chrome.bundle || !Chrome.isSend(item.title)
@@ -663,16 +1253,39 @@ struct Lease {
           }
           return ("Button clicked. Verify the resulting page.", start)
         }
-        guard Accessibility.ownsPoint(item, on: target), eligible(target),
-          capture.current?.digest == r.frame.digest,
-          let page = Chrome.webTarget(item.point, on: target), !page.send
-        else { throw Failure("View changed") }
-        // The page can redraw synchronously inside AXPress. Fence at call entry
-        // and issue one operation only, even if Chrome times out after handling it.
-        let start = HostClock.nowNS
-        guard AXUIElementPerformAction(item.element, kAXPressAction as CFString) == .success
-        else { throw Failure("Control activation unconfirmed") }
+        let start = try BrowserButton.press(
+          pageAtPoint: { Chrome.webTarget(item.point, on: target) },
+          ownsPoint: { Accessibility.ownsPoint(item, on: target, passiveChildrenOnly: true) },
+          valid: {
+            self.generation == ticket && self.now < r.expires && self.eligible(target)
+              && self.capture.current?.digest == r.frame.digest && !InputEvidence.held
+          },
+          post: {
+            // AXPress may redraw synchronously or time out after delivery.
+            self.delivery = .unknown
+            return item.pressOnce()
+          })
         return ("Control activated. Check the resulting page.", start)
+      }
+      if item.windowAction != nil {
+        guard named,
+          RoutineInput.allowsWindowButton(
+            data, control: item, on: target,
+            matches: {
+              Accessibility.ownsWindowButton(item, on: target, attribute: $0)
+            })
+        else { throw Failure("View changed") }
+      }
+      guard Accessibility.ownsPoint(item, on: target, passiveChildrenOnly: true),
+        Accessibility.attribute(item.element, kAXEnabledAttribute) as? Bool != false,
+        generation == ticket, eligible(target), now < r.expires,
+        InputEvidence.accepts(r.frame, current: capture.current, resolved: named)
+      else { throw Failure("View changed") }
+      if item.windowAction != nil {
+        let start = DispatchTime.now().uptimeNanoseconds
+        delivery = .unknown
+        guard item.pressOnce() else { throw Failure("Control activation unconfirmed") }
+        return ("Standard window button pressed.", start)
       }
       posted = try Input.pointer(
         [
@@ -680,6 +1293,12 @@ struct Lease {
           "y": Double((item.point.y - target.bounds.minY) / (target.bounds.height - 1)),
         ], target)
     case "key":
+      if let origin = try FieldWriter.navigationOrigin(data) {
+        let field = try await Accessibility.resolve(origin, on: target)
+        guard FieldWriter.tabOrigin(field, on: target), generation == ticket,
+          now < r.expires, capture.current?.digest == r.frame.digest, eligible(target)
+        else { throw Failure("Field focus changed before navigation") }
+      }
       let ripple = EditorShortcut.ripple(data, in: target.app)
       let editorKey = EditorShortcut.supports(data, in: target.app)
       if PremiereWorkspace.accepts(target.app) && (editorKey || ripple) {
@@ -693,13 +1312,16 @@ struct Lease {
         } catch {
           throw Failure("Editor focus changed before the shortcut")
         }
-        if ripple && !workspace.canRipple(after: r.timeline, routine: r.routine) {
+        if editorKey, let prior = r.timeline, prior != workspace {
+          throw Failure("Editor focus changed before the shortcut")
+        }
+        if ripple && !workspace.canRipple(after: r.timeline, verified: r.validation == .bound) {
           throw Failure("The timeline or linked selection changed. Check the project.")
         }
         guard generation == ticket, now < r.expires, capture.current?.digest == r.frame.digest,
           eligible(target)
         else { throw Failure("View changed before dispatch") }
-      } else if r.routine && editorKey {
+      } else if editorKey {
         guard EditorShortcut.workspace(target), generation == ticket, now < r.expires,
           capture.current?.digest == r.frame.digest, eligible(target)
         else { throw Failure("Editor focus changed before the shortcut") }
@@ -709,17 +1331,20 @@ struct Lease {
       {
         throw Failure("Ask me to send this draft separately.")
       }
+      delivery = .started
       posted = try Input.key(
         data["key"] as? String ?? "", data["modifiers"] as? [String] ?? [], target)
     case "type":
       // Keep a routine browser typing proposal bound to one focused element
       // for the full Unicode stream, including between chunks.
-      let bindFocus = target.app == Chrome.bundle && r.routine
-      let focus = bindFocus ? FieldWriter.currentFocus(target) : nil
+      let bindFocus = target.app == Chrome.bundle || r.continuation != nil
+      let focus =
+        r.continuation?.field.element ?? (bindFocus ? FieldWriter.currentFocus(target) : nil)
       if bindFocus && focus == nil { throw Failure("Field focus interrupted") }
       posted = try await Input.text(data["text"] as? String ?? "", target) {
         self.generation == ticket && self.eligible(target) && self.now < r.expires
           && (focus.map { FieldWriter.focused($0, target: target) } ?? !bindFocus)
+          && (r.typingEditor?.acceptsInsertion ?? true)
       }
     case "click", "drag", "scroll":
       if r.op != "scroll", target.app == Chrome.bundle, let point = target.point(data),

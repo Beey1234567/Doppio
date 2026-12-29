@@ -7,7 +7,8 @@ final class IsolatedCapture: Capture {
   private(set) var started = false
   private(set) var starts = 0
   var hasWindow = true
-  override var ready: Bool { started }
+  var hasFrame = true
+  override var ready: Bool { started && hasFrame }
   override func start(_ approved: Surface) {
     starts += 1
     started = true
@@ -27,6 +28,16 @@ final class IsolatedCapture: Capture {
   var allow = true
   func start(_ input: @escaping (NSEvent, Bool) -> Void) { available = allow }
   func stop() { available = false }
+}
+
+/// Count audio queued by the client without opening a device.
+final class TestPlayback: Audio {
+  private(set) var blocks = 0
+  override func start(mic: Bool, voice: Bool, send: @escaping (Data) -> Void) throws {}
+  override func play(_ data: Data) -> Bool {
+    blocks += 1
+    return true
+  }
 }
 
 /// Record microphone lifecycle without inspecting a route or opening a device.

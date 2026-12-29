@@ -8,6 +8,7 @@
   <a href="README.md">English</a> · 简体中文
 </p>
 <p align="center">
+  <a href="#最新动态">最新动态</a> ·
   <a href="#使用演示">使用演示</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#配置-api">配置 API</a> ·
@@ -25,6 +26,10 @@
 </p>
 
 Doppio 操作应用或回答问题时，也会继续听取指令。你可以让它查找按钮、标注窗口或编辑文档。它播报时，你可以直接纠正，例如 **等一下，标题保留，只改第二段。** Doppio 会停止播报，并根据当前窗口继续处理。
+
+## 最新动态
+
+**2026 年 12 月 21 日** · 使用非流式语音识别时，Doppio 现在会在 Mac 本地运行 [DoppioTurn v1 mini](https://huggingface.co/bigai-nlco/doppio-turn-detector-v1-mini)，判断你是否说完。包括 Silero VAD 在内，[模型下载](docs/turns.md#install-and-configure)总量约为 114 MB。
 
 ## 使用演示
 
@@ -87,7 +92,7 @@ Doppio 操作应用或回答问题时，也会继续听取指令。你可以让�
 |---|---|
 | 观察 | ScreenCaptureKit 每秒最多采集 20 帧。等待控制器确认上一帧时，Mac 只保留最新一帧待发送的画面。 |
 | 决策 | Jev 可以直接选中可见控件。[桌面控制器](docs/backend.md#decision-recovery)等待 Jev 返回结果的时间上限为纯文本 1.4 秒、带图 2.5 秒。Terra 负责处理不确定的判断和多步规划。 |
-| 执行 | Mac 在输入前核对窗口、操作目标和权限。控制器根据新的画面决定下一步。常规编辑可以静默完成。 |
+| 执行 | Mac 在输入前核对窗口、操作目标和权限。设置文字格式前，Mac 会核实选中的文本范围。用户要求达成某个结果时，控制器会逐步检查新的画面。用户明确要求只点一次时，点击后即停止。 |
 | 打断 | 播放语音时，识别仍在继续。检测到新的话语后，系统会取消待执行的操作、清空播放队列，并忽略上一轮迟到的结果。 |
 
 ## 快速开始
@@ -106,7 +111,7 @@ open -e .env config/credentials.yaml
 <details>
 <summary><strong>已有 Mac 版 ZIP 压缩包？</strong> 使用内置的 Python 服务</summary>
 
-解压后把 Doppio 拖到“应用程序”并打开，按下方说明完成授权。在 **Settings → Models → Config…** 中找到 `~/Library/Application Support/Doppio/credentials.yaml`，在同一目录创建 `.env`。按下方说明配置后，退出并重新打开 Doppio。本页中的终端命令需要在源码目录下运行。参阅[安装与签名](docs/deployment.md)。
+解压后把 Doppio 拖到“应用程序”并打开，按下方说明完成授权。打开 **Settings → Models**，分别点击决策、推理、语音识别和语音合成旁的 **Edit…**，填写所用服务的提供商、模型 ID、基础地址和鉴权方式。**Save & Apply** 会重新加载服务并暂停会话。应用内置 Python 运行环境，可直接填写密钥，无需创建 `.env`。直接输入的密钥以明文保存在[个人配置文件](docs/models.md#settings--models)中。下方终端命令供源码用户使用。参阅[安装与签名](docs/deployment.md)。
 
 </details>
 
@@ -161,7 +166,7 @@ decision:
 make doctor && make run
 ```
 
-`make doctor` 在本地检查配置。`make run` 首次运行时会构建 Mac 应用。请为 Doppio 开启**辅助功能**和**屏幕与系统音频录制**权限，然后点击 **Continue**。如果暂时没有语音服务，在 **Settings → General** 中关闭 **Speak**。
+`make doctor` 在本地检查配置。`make run` 首次运行时会构建 Mac 应用。请在 macOS 中为 Doppio 开启**辅助功能**和**屏幕与系统音频录制**权限。两项授权生效后，设置窗口会自动关闭。如需验证身份，请在 macOS 中完成。如果暂时没有语音服务，在 **Settings → General** 中关闭 **Speak**。
 
 <p align="center">
   <img src="docs/assets/idle.png" width="252" alt="输入指令或打开麦克风">
@@ -169,14 +174,30 @@ make doctor && make run
   <img src="docs/assets/compact.png" width="138" alt="紧凑模式">
 </p>
 
-在悬浮栏输入 **打开计算器** 并按回车，再试试 **圈出清除按钮。** 信息不足时，Doppio 会追问。执行重要操作前，它会提示你用文字或语音确认。如果只想看提示，可以关闭 **Settings → Desktop → Run routine actions**。
+在悬浮栏输入 **打开计算器** 并按回车，再试试 **圈出清除按钮。** 信息不足时，Doppio 会追问。启用控制后，Doppio 核实请求和目标即可替换内容、发送消息或更改账户设置，无需再次确认。只有购买、付款和需要管理员权限的系统更改才需要你用[文字或语音确认](docs/safety.md#confirming-consequential-actions)。如果只想看提示，可以关闭 **Settings → Desktop → Run routine actions**。
+
+如果你明确要求只按一次，Doppio 执行后就会停下。如果你指定的是目标，Doppio 可以检查弹出的对话框，再判断下一步。核实结果时如果画面发生变化，Doppio 可以再检查一次，不会重复执行操作。在受支持且已聚焦的编辑器里，它可以选中指令中提到、在可见区域内只出现一次的原文，并检查格式。如果编辑器没有提供样式属性，Doppio 可以借助可见的格式按钮核实状态。如果仍然无法确认选区或格式，Doppio 会停止操作。
+
+如果开始捕获窗口后四秒内仍未收到首帧画面，Doppio 会暂停，输入栏会保留草稿。请检查[窗口共享](docs/windows.md)，准备好后重新提交。
 
 > [!IMPORTANT]
 > 完成设置后，Doppio 会自动共享任务窗口。发出指令前请查看共享标识。访达没有打开窗口时，共享画面可能包含桌面图标。屏幕内容和指令可能会发送给模型服务商，API 调用可能产生费用。麦克风默认关闭。选择 **Pause Doppio** 可暂停共享和收音，连按两次 **Escape** 可结束会话。[隐私与控制](docs/safety.md)
 
 ## 开启语音
 
-Doppio 使用 macOS 的默认输入和输出设备。配置模板默认使用[流式语音 API](docs/models.md#alternative-streaming-apis)。如果使用非流式 Qwen 服务，本地 Silero VAD 会检测你何时开口。Qwen 转写语音的同时，VoxTurn 判断你是否说完。Doppio 按短句请求语音合成，播放期间也能响应打断。
+Doppio 使用 macOS 的默认输入和输出设备，麦克风默认关闭。新安装的应用默认使用 **Qwen3 · SGLang-Omni** 流式语音服务。识别和合成也可以分别选择[其他流式 API](docs/models.md#alternative-streaming-apis)。
+
+### 自行部署流式语音服务
+
+在自己的 Linux GPU 主机上[从源码安装 SGLang-Omni](docs/sglang.md)，激活其 Python 环境后，在 Doppio 源码目录下运行
+
+```sh
+python scripts/serve_speech.py --sglang-dir /path/to/sglang-omni
+```
+
+脚本会启动实时转写服务 Qwen3-ASR 和使用内置音色的 Qwen3-TTS CustomVoice。在 **Settings → Models** 中，两项本地服务均选择 **Qwen3 · SGLang-Omni** 和 **No key**。识别地址为 `ws://127.0.0.1:8000/v1`，合成地址为 `http://127.0.0.1:8001/v1`。如果 GPU 在另一台主机上，建议[用 SSH 转发两个端口](docs/sglang.md#connect-the-mac)。在确保网络安全之前，请保留默认的本机监听地址。
+
+可用 `--host`、`--asr-port` 和 `--tts-port` 修改监听地址和端口。如需使用已获授权的参考音频，可通过 `--reference-wav` 切换到 [Base 模型](docs/sglang.md#optional-voice-reference)。流式识别由服务端检测语音起止，只有非流式识别需要[本地轮次检测器](docs/turns.md)。
 
 <details>
 <summary><strong>通过 HTTP 接入 Qwen3-ASR 和 Qwen3-TTS</strong></summary>
@@ -189,8 +210,9 @@ asr:
   base_url: http://127.0.0.1:8000/v1
   wire: batch
   detector_root: turn
+  turn_detector: doppioturn
   language: auto
-  silence_ms: 128
+  silence_ms: 200
   prewarm: true
 
 tts:
@@ -202,7 +224,7 @@ tts:
   language: auto
 ```
 
-服务端需要支持上述预设音色。你可以改用自己部署的音色，或使用[已获授权的参考音频](docs/voice.md)。安装本地检测器前，请阅读[安装说明和 VoxTurn 的非商业使用条款](docs/turns.md#voice-reference-and-deployment-boundaries)。
+服务端需要支持上述预设音色。你可以改用自己部署的音色，或使用[已获授权的参考音频](docs/voice.md)。[安装本地检测器](docs/turns.md)时，除了 Python 依赖，还会下载并校验约 114 MB 的模型文件。无需 Hugging Face 账号。
 
 ```sh
 make turns
@@ -229,7 +251,7 @@ make probe
 
 欢迎提交改进窗口定位、语音打断测试、应用集成或延迟测量的 Pull Request。
 
-先阅读[开发指南](AGENTS.md)。用 `make test-core` 测试 Python 和 JavaScript，用 `make test-mac` 测试 Swift。反馈问题时，请说明应用版本、复现步骤和预期结果。请勿附上密钥、含隐私的截图或对话记录。
+先阅读[开发指南](AGENTS.md)。用 `make test-core` 测试 Python 和 JavaScript，用 `make test-mac` 测试 Swift。用 `make test-interaction` 离线回归测试控制流程和原生输入。它会单独编译测试程序，保留已签名的应用。详见[保留已授权版本进行测试](docs/deployment.md#permission-identity-during-development)。反馈问题时，请说明应用版本、复现步骤和预期结果。请勿附上密钥、含隐私的截图或对话记录。
 
 [Python 控制器](docs/backend.md) · [Mac 客户端](docs/interface.md) · [应用集成](docs/adapters/README.md) · [基准评测](benchmark/README.md) · [自定义头像](skills/create-avatar/SKILL.md)
 
@@ -241,4 +263,4 @@ make probe
 
 ## 许可证
 
-Doppio 采用 [MIT 许可证](LICENSE)。改编自 Freefall 的代码保留[原许可声明](mac/Resources/Freefall-LICENSE.txt)。可选的 [VoxTurn 模型](docs/turns.md#voice-reference-and-deployment-boundaries)另受非商业使用条款约束。
+Doppio 采用 [MIT 许可证](LICENSE)。改编自 Freefall 的代码保留[原许可声明](mac/Resources/Freefall-LICENSE.txt)。当前锁定的 [DoppioTurn 权重和推理代码](docs/turns.md#voice-reference-and-deployment-boundaries)均采用 Apache 2.0 许可证。

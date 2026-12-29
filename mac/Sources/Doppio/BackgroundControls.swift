@@ -5,8 +5,9 @@ import CryptoKit
 /// A covered window can expose a small set of buttons through Accessibility.
 /// The only effect here is one AXPress addressed to a freshly resolved element.
 enum BackgroundControls {
-  private static var allowed: Bool {
-    AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() && !IsSecureEventInputEnabled()
+  private static func allowed(_ target: Surface) -> Bool {
+    DesktopAccess.canControl(target.app) && CGPreflightScreenCaptureAccess()
+      && !IsSecureEventInputEnabled()
   }
 
   struct Button {
@@ -22,7 +23,8 @@ enum BackgroundControls {
       guard role == "AXButton", subrole == nil || subrole == "AXUnknown",
         enabled == true, !hidden, pressable,
         !bounds.isNull, !bounds.isInfinite, bounds.size.width > 0, bounds.size.height > 0,
-        target.bounds.contains(bounds), let label = labels.first, !label.isEmpty,
+        target.bounds.contains(bounds), ActionApproval.protectedLabel(labels) == nil,
+        let label = labels.first, !label.isEmpty,
         labels.allSatisfy({
           $0.count <= 128 && !RoutineInput.sensitive($0) && !Chrome.isSend($0)
             && $0.rangeOfCharacter(from: .controlCharacters) == nil
@@ -66,10 +68,10 @@ enum BackgroundControls {
     let root: AXUIElement
     let page: URL?
     let application: AXUIElement
-    let deadline: TimeInterval
+    let reader: AXReader
 
     init?(_ target: Surface) {
-      guard allowed, let window = WindowDirectory.axWindow(target) else { return nil }
+      guard allowed(target), let window = WindowDirectory.axWindow(target) else { return nil }
       self.target = target
       self.window = window
       application = AXUIElementCreateApplication(target.pid)
@@ -85,22 +87,11 @@ enum BackgroundControls {
         root = window
         page = nil
       }
-      deadline = ProcessInfo.processInfo.systemUptime + 0.3
+      reader = .native(pid: target.pid, deadline: ProcessInfo.processInfo.systemUptime + 0.3)
     }
 
-    var current: Bool { !Task.isCancelled && ProcessInfo.processInfo.systemUptime < deadline }
-
-    /// One bounded IPC per ancestor. Unsupported optional attributes arrive as
-    /// AX errors in the corresponding slots, leaving the array positions stable.
-    private func read(_ node: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
-      var pid: pid_t = 0
-      var raw: CFArray?
-      guard current, AXUIElementGetPid(node, &pid) == .success, pid == target.pid,
-        AXUIElementSetMessagingTimeout(node, 0.03) == .success,
-        AXUIElementCopyMultipleAttributeValues(node, names as CFArray, [], &raw) == .success,
-        let values = raw as? [AnyObject], values.count == names.count
-      else { return nil }
-      return Dictionary(uniqueKeysWithValues: zip(names, values))
+    var current: Bool {
+      !Task.isCancelled && ProcessInfo.processInfo.systemUptime < reader.deadline
     }
 
     /// Hit-test within the owning process so a different app covering this window
@@ -114,7 +105,7 @@ enum BackgroundControls {
       var found = false
       for _ in 0..<36 {
         guard
-          let attrs = read(
+          let attrs = try? reader.attributes(
             node,
             [
               kAXRoleAttribute, kAXSubroleAttribute, kAXHiddenAttribute, kAXEnabledAttribute,
@@ -143,27 +134,22 @@ enum BackgroundControls {
       return false
     }
 
-    func inspect(_ node: AXUIElement) -> Control? {
-      guard
-        let attrs = read(
-          node,
-          [
-            kAXRoleAttribute, kAXWindowAttribute, kAXPositionAttribute, kAXSizeAttribute,
-            kAXSubroleAttribute, kAXEnabledAttribute, kAXHiddenAttribute, kAXTitleAttribute,
-            kAXDescriptionAttribute, kAXHelpAttribute,
-          ]), attrs[kAXRoleAttribute] as? String == "AXButton",
-        let owner = attrs[kAXWindowAttribute], CFEqual(owner, window),
-        let pos = attrs[kAXPositionAttribute], let size = attrs[kAXSizeAttribute],
-        CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
-      else { return nil }
-      var origin = CGPoint.zero
-      var extent = CGSize.zero
+    func inspect(_ node: AXUIElement) throws -> Control? {
+      let attrs = try reader.attributes(
+        node,
+        [
+          kAXRoleAttribute, kAXWindowAttribute, kAXPositionAttribute, kAXSizeAttribute,
+          kAXSubroleAttribute, kAXEnabledAttribute, kAXHiddenAttribute, kAXTitleAttribute,
+          kAXDescriptionAttribute, kAXHelpAttribute,
+        ])
+      guard attrs[kAXRoleAttribute] as? String == "AXButton",
+        let owner = attrs[kAXWindowAttribute], CFEqual(owner, window)
+      else { throw AXScanFailure.wrongOwner }
+      let rect = try AXReader.bounds(attrs)
       var actions: CFArray?
-      guard AXValueGetValue(pos as! AXValue, .cgPoint, &origin),
-        AXValueGetValue(size as! AXValue, .cgSize, &extent),
-        AXUIElementCopyActionNames(node, &actions) == .success, let actions = actions as? [String]
-      else { return nil }
-      let rect = CGRect(origin: origin, size: extent)
+      guard current, AXUIElementCopyActionNames(node, &actions) == .success,
+        let actions = actions as? [String]
+      else { throw AXScanFailure.readFailed }
       let labels = [kAXTitleAttribute, kAXDescriptionAttribute].compactMap { attrs[$0] as? String }
         .filter { !$0.isEmpty }
       guard !labels.isEmpty else { return nil }
@@ -175,7 +161,8 @@ enum BackgroundControls {
         labels: labels + [attrs[kAXHelpAttribute] as? String ?? ""],
         bounds: rect)
       let center = CGPoint(x: rect.midX, y: rect.midY)
-      guard let label = button.label(in: target), owns(node, point: center) else { return nil }
+      guard let label = button.label(in: target) else { return nil }
+      guard owns(node, point: center) else { throw AXScanFailure.wrongOwner }
       let id = identifier(
         window: WindowDirectory.key(target), root: CFHash(root), page: page,
         button: CFHash(node), label: label, rect: rect)
@@ -183,46 +170,40 @@ enum BackgroundControls {
     }
   }
 
-  static func visible(_ target: Surface) -> [Control] {
-    guard let scope = Scope(target) else { return [] }
-    var queue = [scope.root]
-    var index = 0
-    var controls = [Control]()
-    while index < queue.count, index < 360, controls.count < 24, scope.current {
-      let item = queue[index]
-      index += 1
-      AXUIElementSetMessagingTimeout(item, 0.03)
-      guard let role = Accessibility.attribute(item, kAXRoleAttribute) as? String else { continue }
+  static func scan(_ target: Surface) -> AXScan {
+    guard let scope = Scope(target) else { return .incomplete(.unavailable) }
+    let result = scope.reader.walk([scope.root], in: target, limit: 24) { item, role, _, dialog in
+      guard dialog == nil else { throw AXScanFailure.ambiguousDialog }
       if role == "AXButton" {
-        if let button = scope.inspect(item) { controls.append(button) }
-      } else if !["AXTextField", "AXTextArea", "AXStaticText", "AXComboBox", "AXLink"].contains(
-        role)
-        && (role != "AXWebArea" || CFEqual(scope.root, item))
-      {
-        var children: CFArray?
-        if AXUIElementCopyAttributeValues(item, kAXChildrenAttribute as CFString, 0, 32, &children)
-          == .success, let items = children as? [AXUIElement]
-        {
-          queue.append(contentsOf: items)
-        }
+        guard let control = try scope.inspect(item) else { return .skip }
+        return .control(control)
       }
+      if ["AXTextField", "AXTextArea", "AXStaticText", "AXComboBox", "AXLink"].contains(role)
+        || (role == "AXWebArea" && !CFEqual(scope.root, item))
+      {
+        return .skip
+      }
+      return .descend
     }
-    guard !Task.isCancelled, allowed else { return [] }
+    guard case .complete(let controls) = result else { return result }
+    guard scope.current, allowed(target) else { return .incomplete(.unavailable) }
     let kept = uniqueIDs(controls.map { ($0.id, $0.title) })
-    return controls.filter { kept.contains($0.id) }
+    return .complete(controls.filter { kept.contains($0.id) })
   }
 
-  @MainActor static func press(id: String, on target: Surface, valid: () -> Bool) async throws
+  @MainActor static func press(
+    id: String, on target: Surface, starting: () -> Void = {}, valid: () -> Bool
+  ) async throws
     -> UInt64
   {
     try Task.checkCancellation()
-    guard valid(), allowed, let front = Surface.front(), front != target else {
-      throw Failure("View changed before dispatch")
+    guard valid(), allowed(target), let front = Surface.front(), front != target else {
+      throw Failure("Background control unavailable")
     }
     let lookup = Task.detached(priority: .userInitiated) { () -> (Control, TimeInterval)? in
-      let matches = visible(target).filter { $0.id == id }
+      let matches = scan(target).controls.filter { $0.id == id }
       guard matches.count == 1, !Task.isCancelled, let scope = Scope(target),
-        let fresh = scope.inspect(matches[0].element), fresh.id == id
+        let fresh = try? scope.inspect(matches[0].element), scope.current, fresh.id == id
       else { return nil }
       return (fresh, ProcessInfo.processInfo.systemUptime)
     }
@@ -232,23 +213,32 @@ enum BackgroundControls {
       lookup.cancel()
     }
     try Task.checkCancellation()
-    guard let (control, checkedAt) = result else { throw Failure("View changed before dispatch") }
+    guard let (control, checkedAt) = result else { throw Failure("Background control unavailable") }
     return try pressOnce(
       checkedAt: checkedAt,
       valid: {
-        WindowDirectory.resolve(WindowDirectory.key(target)) == target
-          && Surface.front() == front && allowed && valid()
+        guard let current = Surface.front(), current != target else { return false }
+        return WindowDirectory.resolve(WindowDirectory.key(target)) == target && allowed(target)
+          && valid()
       },
-      perform: { AXUIElementPerformAction(control.element, kAXPressAction as CFString) == .success }
+      prepare: { AXUIElementSetMessagingTimeout(control.element, $0) == .success },
+      perform: {
+        starting()
+        return AXUIElementPerformAction(control.element, kAXPressAction as CFString) == .success
+      }
     )
   }
 
-  @MainActor static func pressOnce(checkedAt: TimeInterval, valid: () -> Bool, perform: () -> Bool)
-    throws -> UInt64
-  {
+  @MainActor static func pressOnce(
+    checkedAt: TimeInterval, valid: () -> Bool, prepare: (Float) -> Bool = { _ in true },
+    perform: () -> Bool
+  ) throws -> UInt64 {
     try Task.checkCancellation()
-    guard valid(), (0...0.15).contains(ProcessInfo.processInfo.systemUptime - checkedAt)
-    else { throw Failure("View changed before dispatch") }
+    // The 30 ms discovery timeout can expire while AppKit animates a successful
+    // press. Give the single action its own bounded acknowledgement window.
+    guard valid(), (0...0.15).contains(ProcessInfo.processInfo.systemUptime - checkedAt),
+      prepare(0.25)
+    else { throw Failure("Background control unavailable") }
     try Task.checkCancellation()
     let started = HostClock.nowNS
     guard perform() else { throw Failure("Control activation unconfirmed") }

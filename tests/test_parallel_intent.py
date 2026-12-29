@@ -78,37 +78,26 @@ class ProposalChecks(unittest.IsolatedAsyncioTestCase):
             "scope_a0": "routine",
             "trim": "no",
         }
-        self.models._reasoning.resolve.return_value = {"trim": "no"}
         with self.assertRaises(NeedsEvidence):
             await self.models.select(proposal, state, "view")
         self.assertIsNone(proposal._routine)
-        self.models._reasoning.resolve.return_value = {"trim": "yes"}
+        self.models._reasoning.resolve.assert_not_awaited()
+        self.models._decision.ask.return_value["trim"] = "yes"
         chosen = await self.models.select(proposal, state, "view")
         self.assertEqual(chosen.key, "delete")
-        self.assertIsNone(proposal._routine)
+        self.assertIs(proposal._routine, chosen)
         self.models._decision.ask.return_value = {"check_a0": "allow", "scope_a0": "routine"}
         with self.assertRaises(NeedsEvidence):
             await self.models.select(proposal, state | {"background": True}, "view")
         await self.models.select(proposal, state | {"app": "com.google.Chrome"}, "view")
         self.assertIsNone(proposal._routine)
 
-    async def test_jev_disagreement_requires_independent_decision_and_cannot_veto(self):
+    async def test_binding_denial_cannot_trigger_a_second_opinion(self):
         proposal = await self.proposed(key="tab")
-        self.models._decision.ask.return_value = {"check_a0": "deny", "scope_a0": "confirm"}
-        for verdict in ("routine", "confirm", "unverified"):
-            self.models._reasoning.resolve.return_value = {"check_a0": "allow", "scope_a0": verdict}
-            if verdict == "unverified":
-                with self.assertRaises(NeedsEvidence):
-                    await self.models.select(proposal, STEP, "view")
-            else:
-                await self.models.select(proposal, STEP, "view")
-            self.assertEqual(proposal._routine is not None, verdict == "routine")
-            outstanding = self.models._reasoning.resolve.await_args.args[1]
-            self.assertEqual(set(outstanding), {"check_a0", "scope_a0"})
-            self.assertIn("unverified", outstanding["scope_a0"]["criteria"])
-        self.models._reasoning.resolve.return_value = {"check_a0": "deny", "scope_a0": "routine"}
+        self.models._decision.ask.return_value = {"check_a0": "deny", "scope_a0": "unverified"}
         with self.assertRaises(Rejected):
             await self.models.select(proposal, STEP, "view")
+        self.models._reasoning.resolve.assert_not_awaited()
         self.assertIsNone(proposal._routine)
 
     async def test_review_failure_sends_nothing_and_only_resolves_disputed_fields(self):
@@ -121,15 +110,32 @@ class ProposalChecks(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(proposal._routine)
         self.models.metric.assert_any_call("resolution_invalid", 1)
 
-    async def test_send_still_requires_explicit_release_and_is_never_routine(self):
+    async def test_send_requires_independent_live_release_and_no_second_user_prompt(self):
         proposal = await self.proposed("send")
         self.models._decision.ask.return_value = {"check_a0": "allow", "pick": "a0", "release": "no"}
-        self.models._reasoning.resolve.return_value = {"release": "no"}
         with self.assertRaises(Rejected):
             await self.models.select(proposal, STEP, "view")
-        self.models._reasoning.resolve.return_value = {"release": "yes"}
-        await self.models.select(proposal, STEP, "view")
-        self.assertIsNone(proposal._routine)
+        self.models._reasoning.resolve.assert_not_awaited()
+        self.models._decision.ask.return_value["release"] = "yes"
+        chosen = await self.models.select(proposal, STEP, "view")
+        self.assertIs(proposal._routine, chosen)
+
+    async def test_capture_needs_a_specific_current_request_and_cannot_upgrade_denial(self):
+        proposal = await self.proposed(
+            "round", left="A", right="B", capture_if="left", shutter={"x": 0.5, "y": 0.9}
+        )
+        self.models._decision.ask.return_value = {"pick": "a0", "check_a0": "allow", "capture": "no"}
+        with self.assertRaises(Rejected):
+            await self.models.select(proposal, STEP, "view")
+        self.models._reasoning.resolve.assert_not_awaited()
+        self.models._decision.ask.return_value["capture"] = "yes"
+        chosen = await self.models.select(
+            proposal,
+            STEP | {"current_request": "Both players consent. Take one photo if A wins."},
+            "view",
+        )
+        self.assertEqual(chosen.capture_if, "left")
+        self.assertIsNone(proposal._approval)
 
     async def test_unselected_alternative_cannot_trigger_an_extra_call(self):
         proposal = await self.proposed(key="tab")
@@ -142,18 +148,19 @@ class ProposalChecks(unittest.IsolatedAsyncioTestCase):
         self.assertIs(chosen, proposal._routine)
         self.models._reasoning.resolve.assert_not_awaited()
 
-    async def test_disagreement_on_followup_preserves_the_planners_requested_work(self):
+    async def test_explicit_stop_cannot_be_overturned_by_another_resolution(self):
         proposal = await self.proposed("search", query="weather")
         proposal.more = True
         self.models._decision.ask.return_value = {
+            "web_task": "yes",
             "matches": "yes",
             "safe": "allow",
             "inspect_results": "stop",
         }
         self.models._reasoning.resolve.return_value = {"inspect_results": "inspect"}
         await self.models.select(proposal, STEP)
-        self.assertTrue(proposal.more)
-        self.assertEqual(set(self.models._reasoning.resolve.await_args.args[1]), {"inspect_results"})
+        self.assertFalse(proposal.more)
+        self.models._reasoning.resolve.assert_not_awaited()
 
     async def test_silent_single_observation_only(self):
         proposal = await self.proposed("wait", ms=100)
@@ -202,12 +209,19 @@ class ProposalChecks(unittest.IsolatedAsyncioTestCase):
         guest._decision = AsyncMock()
         guest._reasoning = AsyncMock()
         guest._reasoning.reason.return_value = plan("key", key="tab")
-        guest._decision.ask.return_value = {"check_a0": "allow", "scope_a0": "routine"}
+        guest._decision.ask.return_value = {
+            "goal": "sequence",
+            "check_a0": "allow",
+            "scope_a0": "routine",
+        }
         result = await asyncio.wait_for(client.predict("Next field", scene(), None), 2)
         self.assertEqual(len(result["actions"]), 1)
         self.assertEqual(client.session.settings.pace, 0.07)
         self.assertEqual(client.session.settings.effort, "none")
-        self.assertIn("Do not send", guest._decision.ask.await_args.args[1]["check_a0"]["instructions"])
+        target, goal = guest._decision.ask.await_args_list
+        self.assertIn("Do not send", target.args[1]["check_a0"]["instructions"])
+        self.assertEqual(set(goal.args[1]), {"goal"})
+        self.assertFalse(goal.args[2])
 
     async def test_new_evidence_replaces_the_entire_unexecuted_proposal(self):
         guest = GuestModels(config(), Mock())
@@ -217,8 +231,10 @@ class ProposalChecks(unittest.IsolatedAsyncioTestCase):
         guest._decision = AsyncMock()
         guest._reasoning.reason.side_effect = [plan("key", key="tab"), plan("key", key="down")]
         guest._decision.ask.side_effect = [
-            {"check_a0": "allow", "scope_a0": "confirm"},
+            {"check_a0": "allow", "scope_a0": "unverified"},
+            {"goal": "sequence"},
             {"check_a0": "allow", "scope_a0": "routine"},
+            {"goal": "sequence"},
         ]
         guest._reasoning.resolve.return_value = {"scope_a0": "unverified"}
         first = await asyncio.wait_for(client.predict("Navigate", scene(), None), 2)
@@ -231,7 +247,10 @@ class ProposalChecks(unittest.IsolatedAsyncioTestCase):
         self.assertIn("'down'", second["actions"][0])
         self.assertNotIn("'tab'", second["actions"][0])
         self.assertTrue(guest._reasoning.reason.await_args.args[0]["reinspected"])
-        self.assertEqual(guest._decision.ask.await_count, 2)
+        calls = guest._decision.ask.await_args_list
+        self.assertEqual(sum("scope_a0" in c.args[1] for c in calls), 2)
+        self.assertEqual(sum(set(c.args[1]) == {"goal"} for c in calls), 2)
+        self.assertEqual(len(calls), 4)
 
     async def test_guest_silent_finish_requires_the_real_post_input_decision(self):
         metric = Mock()
@@ -243,7 +262,11 @@ class ProposalChecks(unittest.IsolatedAsyncioTestCase):
         move = plan("key", key="down")
         move.more = True
         guest._reasoning.reason.side_effect = [move, plan("done")]
-        guest._decision.ask.return_value = {"check_a0": "allow", "scope_a0": "routine"}
+        guest._decision.ask.return_value = {
+            "goal": "sequence",
+            "check_a0": "allow",
+            "scope_a0": "routine",
+        }
         first = await asyncio.wait_for(client.predict("Move down", document("A"), None), 2)
         self.assertIn("'down'", first["actions"][0])
         self.assertFalse(guest.finished)
@@ -252,7 +275,9 @@ class ProposalChecks(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["actions"], ["DONE"])
         self.assertEqual(guest._reasoning.reason.await_count, 2)
-        guest._decision.ask.assert_awaited_once()
+        target, goal = guest._decision.ask.await_args_list
+        self.assertIn("check_a0", target.args[1])
+        self.assertEqual(set(goal.args[1]), {"goal"})
         metric.assert_any_call("silent_finish", 1)
 
     async def test_long_turn_exposes_its_actual_limit_without_adding_calls_or_completion(self):
@@ -371,7 +396,7 @@ class BatchedIntent(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_button_press_and_no_label_tree_in_request(self):
         self.models.ask.return_value = dict(
-            routing="general", direct_target="button", direct_scope="single"
+            routing="general", direct_target="button", direct_scope="single", button_goal="gesture"
         )
         self.send("say", text="Press Next")
         (action,) = await self.output()
@@ -381,9 +406,50 @@ class BatchedIntent(unittest.IsolatedAsyncioTestCase):
         self.models.reason.assert_not_awaited()
         self.assertNotIn(BUTTON["id"], str(self.models.ask.await_args))
 
+    async def test_guide_route_overrules_a_conflicting_button_shortcut(self):
+        self.models.ask.return_value = dict(
+            intent="command",
+            routing="guide",
+            direct_target="button",
+            direct_scope="single",
+            button_goal="gesture",
+        )
+        self.models.reason.return_value = plan("click", x=0.5, y=0.5)
+        self.session.submit("Montre-moi le bouton Next", "speech")
+        self.assertFalse(await self.output())
+        self.models.ask.assert_awaited_once()
+        self.assertIn("direct_target", self.models.ask.await_args.args[1])
+        self.assertEqual(self.models.reason.await_args.kwargs["mode"], "guide")
+        self.models.select.assert_not_awaited()
+
+    async def test_annotation_excludes_shortcuts_without_revoking_the_next_command(self):
+        self.models.ask.return_value = dict(
+            routing="general", direct_target="button", direct_scope="single", button_goal="gesture"
+        )
+        self.models.reason.return_value = plan(
+            "overlay", marks=[dict(id="cue", shape="ring", x=0.3, y=0.4)]
+        )
+        self.send("say", text="Circle the Next button")
+        self.assertFalse(await self.output())
+        self.models.ask.assert_not_awaited()
+        self.assertEqual(self.models.reason.await_args.kwargs["mode"], "guide")
+        self.assertTrue(any(e["event"] == "overlay" for e in self.events))
+        self.send("takeover", serial=1)
+        self.send("frame", app="example", window="w", seq=2, image="new pixels")
+        self.send("controls", window="w", seq=2, items=[BUTTON])
+        self.send("say", text="Press Next")
+        (event,) = await self.output()
+        self.assertEqual(event["action"], {"op": "press", "id": BUTTON["id"]})
+        self.models.ask.assert_awaited_once()
+        self.models.reason.assert_awaited_once()
+
     async def test_spoken_preview_only_dispatches_once_after_matching_commit(self):
         self.models.ask.return_value = dict(
-            intent="command", routing="general", direct_target="button", direct_scope="single"
+            intent="command",
+            routing="general",
+            direct_target="button",
+            direct_scope="single",
+            button_goal="gesture",
         )
         self.session.intents.prepare("Press Next")
         await asyncio.wait_for(self.session.jobs["intent"], 1)
@@ -397,7 +463,13 @@ class BatchedIntent(unittest.IsolatedAsyncioTestCase):
 
     async def test_revised_speech_cannot_reuse_a_ready_button_press(self):
         self.models.ask.side_effect = [
-            dict(intent="command", routing="general", direct_target="button", direct_scope="single"),
+            dict(
+                intent="command",
+                routing="general",
+                direct_target="button",
+                direct_scope="single",
+                button_goal="gesture",
+            ),
             dict(intent="command", routing="launch", direct_target="d0", direct_scope="single"),
         ]
         self.session.intents.prepare("Press Next")
@@ -419,12 +491,20 @@ class BatchedIntent(unittest.IsolatedAsyncioTestCase):
         self.models.ask.assert_awaited_once()
         self.models.reason.assert_awaited_once()
         state, image = self.models.reason.await_args.args
-        self.assertEqual((state["available_ops"], image), (["ask", "open"], ""))
+        self.assertEqual((state["available_ops"], image), (["fail", "open"], ""))
+        self.models.select.assert_not_awaited()
+        self.assertIsNone(self.session.state.clarification)
+        self.assertFalse(any(e["event"] in {"question", "error"} for e in self.events))
+        replies = [e["text"] for e in self.events if e["event"] == "reply"]
+        self.assertEqual(len(replies), 1)
+        self.assertNotIn("?", replies[0])
 
     async def test_stale_control_can_only_trigger_fresh_planning(self):
         async def change(*_):
             self.send("frame", app="example", window="w", seq=2, image="other")
-            return dict(routing="general", direct_target="button", direct_scope="single")
+            return dict(
+                routing="general", direct_target="button", direct_scope="single", button_goal="gesture"
+            )
 
         self.models.ask.side_effect = change
         self.send("say", text="Press Next")
