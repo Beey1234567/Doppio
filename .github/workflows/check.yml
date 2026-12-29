@@ -14,7 +14,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 22 
       - run: make setup
       - name: Check the wire schema and protocol version
         env:
